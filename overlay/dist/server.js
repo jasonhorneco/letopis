@@ -6961,9 +6961,11 @@ var Simulation = class _Simulation {
       const royal = this.isCapital(b) ? this.royalBlood(b) : null;
       const single = (p) => !p.partnerId && this.ageOf(p) >= 16 && this.ageOf(p) <= 55 && !(royal?.has(p.id) && this.ageOf(p) < 28);
       const men = m.filter((p) => p.sex === 0 && single(p));
+      // Pairing does not clear partners. A woman who moves is already paired.
+      const women = men.length ? m.filter((p) => p.sex === 1 && single(p)) : [];
       for (const man of men) {
         if (!this.rng.chance(0.7)) continue;
-        let pool = m.filter((p) => p.sex === 1 && single(p) && !this.isKin(man, p));
+        let pool = women.filter((p) => !p.partnerId && !this.isKin(man, p));
         let other = null;
         if (!pool.length || this.rng.chance(0.3)) {
           for (const ob of this.s.bands) {
