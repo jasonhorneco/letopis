@@ -3,9 +3,14 @@ name: Publish Vault image
 on:
   push:
     branches: [vault-image-build]
+    paths:
+      - Dockerfile
+      - delta.sha
+      - effective.sha
+      - 'overlay/**'
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 concurrency:
@@ -54,6 +59,10 @@ jobs:
           docker run -d --name "$name" --network none -e LETOPIS_INIT_NEW=1 --mount "type=bind,src=$data,dst=/data" letopis-vault:ci
           health first-health.json
           docker exec "$name" wget -qO /dev/null http://127.0.0.1:2222/
+          docker exec "$name" wget -qO- http://127.0.0.1:2222/version.json > viewer-version.json
+          version="$(python3 -c 'import json; p=json.load(open("overlay/package.json")); w=json.load(open("viewer-version.json")); assert p["version"] == w["viewerVersion"] == w["version"]; print(p["version"])')"
+          docker exec "$name" wget -qO- http://127.0.0.1:2222/app.js > served-app.js
+          grep -Fq "Letopis $version" served-app.js
           docker exec "$name" wget -qO /dev/null 'http://127.0.0.1:2222/api/stats?span=1000'
           docker stop -t 90 "$name"
           test "$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$name")" = '0 false'
@@ -65,6 +74,7 @@ jobs:
           docker stop -t 90 "$name"
           test "$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$name")" = '0 false'
       - name: Publish verified Vault tag
+        id: publish
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOURCE_SHA: ${{ github.sha }}
@@ -74,7 +84,36 @@ jobs:
           repo=ghcr.io/jasonhorneco/letopis
           revision="vault-$SOURCE_SHA"
           docker tag letopis-vault:ci "$repo:$revision"
-          docker push "$repo:$revision"
+          docker push "$repo:$revision" | tee immutable-push.log
+          digest="$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}) size:.*/\1/p' immutable-push.log | tail -n1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           docker tag letopis-vault:ci "$repo:vault"
-          docker push "$repo:vault"
+          docker push "$repo:vault" | tee channel-push.log
+          promoted="$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}) size:.*/\1/p' channel-push.log | tail -n1)"
+          test "$promoted" = "$digest"
           docker logout ghcr.io
+      - name: Record the verified release in GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ github.sha }}
+          PRIOR_SHA: ${{ github.event.before }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tag="vault-$SOURCE_SHA"
+          version="$(python3 -c 'import json; print(json.load(open("overlay/package.json"))["version"])')"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
+          {
+            printf 'Vault build of Letopis %s. Runtime file checks, HTTP smoke tests, and a disposable save/reopen test passed.\n\n' "$version"
+            printf -- '- Unraid update channel: ghcr.io/jasonhorneco/letopis:vault\n'
+            printf -- '- Exact image: ghcr.io/jasonhorneco/letopis@%s\n' "$IMAGE_DIGEST"
+            printf -- '- [Build and test results](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            if [[ "$PRIOR_SHA" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$PRIOR_SHA" =~ ^0+$ ]]; then
+              printf -- '- [Changes in this push](%s/%s/compare/%s...%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PRIOR_SHA" "$SOURCE_SHA"
+            fi
+          } > release-notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+            --title "Letopis $version for Vault (${SOURCE_SHA:0:7})" --notes-file release-notes.md --latest=false
