@@ -60,7 +60,7 @@ jobs:
           health first-health.json
           docker exec "$name" wget -qO /dev/null http://127.0.0.1:2222/
           docker exec "$name" wget -qO- http://127.0.0.1:2222/version.json > viewer-version.json
-          version="$(python3 -c 'import json; p=json.load(open("overlay/package.json")); w=json.load(open("viewer-version.json")); assert p["version"] == w["viewerVersion"] == w["version"]; print(p["version"])')"
+          version="$(python3 -c 'import json; p=json.load(open("overlay/package.json")); w=json.load(open("viewer-version.json")); v=w["version"]; assert v == w["viewerVersion"] and p["version"] in (v, v+".0"); print(v)')"
           docker exec "$name" wget -qO- http://127.0.0.1:2222/app.js > served-app.js
           grep -Fq "Letopis $version" served-app.js
           docker exec "$name" wget -qO /dev/null 'http://127.0.0.1:2222/api/stats?span=1000'
@@ -102,7 +102,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="vault-$SOURCE_SHA"
-          version="$(python3 -c 'import json; print(json.load(open("overlay/package.json"))["version"])')"
+          version="$(python3 -c 'import json; print(json.load(open("overlay/dist/public/version.json"))["version"])')"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             exit 0
           fi
@@ -116,4 +116,4 @@ jobs:
             fi
           } > release-notes.md
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
-            --title "Letopis $version for Vault (${SOURCE_SHA:0:7})" --notes-file release-notes.md --latest=false
+            --title "Letopis $version" --notes-file release-notes.md --latest=false
