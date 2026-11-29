@@ -45,13 +45,15 @@ function save(key: string, v: unknown) {
 }
 
 /** '/mars' when watching the second world: every question to the server goes there */
-const BASE = location.pathname.startsWith('/mars') ? '/mars' : '';
+const pageRoot = new URL('.', import.meta.url);
+const BASE = pageRoot.pathname.endsWith('/mars/') ? '/mars' : '';
+const earthRoot = BASE ? new URL('../', pageRoot) : pageRoot;
 /** the Earth can grow by whole maps: this page shows the whole world ('all') or one map ('gx,gy') */
 let viewMap = BASE ? 'all' : store<string>('letopis.view', 'all');
 /** questions about places on the map carry the view, so the server answers in its coordinates */
 const viewed = (path: string) => (/^\/api\/(world|snapshot|band\/)/.test(path) && viewMap !== 'all' ? `${path}${path.includes('?') ? '&' : '?'}map=${viewMap}` : path);
 async function api<T>(path: string): Promise<T> {
-  const r = await fetch(BASE + viewed(path));
+  const r = await fetch(new URL(viewed(path).slice(1), pageRoot));
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json() as Promise<T>;
 }
@@ -296,7 +298,9 @@ setInterval(() => void checkVersion(), 60_000);
 }
 
 function connect() {
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${BASE}/ws${viewMap !== 'all' ? `?map=${viewMap}` : ''}`);
+  const socketUrl = new URL(viewMap === 'all' ? 'ws' : `ws?map=${viewMap}`, pageRoot);
+  socketUrl.protocol = socketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(socketUrl);
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.t === 'snapshot') onSnapshot(m);
@@ -836,7 +840,7 @@ function followStep() {
 
 async function showSecret(spot: SecretSpot) {
   const kind = SECRET_KIND(spot.kind);
-  const res = await fetch(`${BASE}/api/secret/${spot.k}`, { method: 'POST' }).then((x) => x.json()).catch(() => null) as { first: boolean; found: number } | null;
+  const res = await fetch(new URL(`api/secret/${spot.k}`, pageRoot), { method: 'POST' }).then((x) => x.json()).catch(() => null) as { first: boolean; found: number } | null;
   r.markSecret(spot.k);
   if (activeTab === 'secrets') renderSide();
   openCard(`
@@ -1109,14 +1113,14 @@ if ((window as unknown as { LetopisApp?: unknown }).LetopisApp) {
 const planetBtn = $('#planetBtn') as HTMLButtonElement;
 document.body.classList.toggle('mars', !!BASE);
 if (BASE) $('.brand').insertAdjacentHTML('beforeend', ` <span class="planet">· ${T('Марс', 'Mars', 'Mars')}</span>`);
-const showPlanet = () => fetch('/api/planets').then((x) => x.json()).then((pl: { mars: boolean }) => {
+const showPlanet = () => fetch(new URL('api/planets', earthRoot)).then((x) => x.json()).then((pl: { mars: boolean }) => {
   planetBtn.hidden = !BASE && !pl.mars;
   planetBtn.textContent = BASE ? T('Земя', 'Earth', 'Erde') : T('Марс', 'Mars', 'Mars');
   planetBtn.title = BASE ? T('Обратно към Земята', 'Back to the Earth', 'Zurück zur Erde') : T('Колонията на Марс', 'The colony on Mars', 'Die Kolonie auf dem Mars');
 }).catch(() => undefined);
 void showPlanet();
 setInterval(showPlanet, 60_000);
-planetBtn.onclick = () => { location.href = BASE ? '/' : '/mars/'; };
+planetBtn.onclick = () => { location.href = new URL(BASE ? './' : 'mars/', earthRoot).href; };
 // ---------- more maps: the whole world or one map at a time ----------
 
 /** the tile in the middle of the screen */
@@ -1169,7 +1173,7 @@ function setupMaps() {
       const i = gx + 2, j = gy + 2;
       const pos = `left:calc(var(--cw) * ${(i - j + 4) / 2});top:calc(var(--ch) * ${(i + j) / 2})`;
       if (!open(gx, gy)) { html += `<div class="closed" style="${pos}"></div>`; continue; }
-      html += `<img src="/api/minimap?map=${gx},${gy}&t=${stamp}" data-map="${gx},${gy}" style="${pos}" alt="" draggable="false">`;
+      html += `<img src="api/minimap?map=${gx},${gy}&t=${stamp}" data-map="${gx},${gy}" style="${pos}" alt="" draggable="false">`;
       if (gx === hx && gy === hy) html += `<div class="maps-ring" style="${pos}"><svg viewBox="0 0 100 50" preserveAspectRatio="none"><polygon points="50,1 99,25 50,49 1,25" fill="none" stroke="#fff" stroke-width="2" vector-effect="non-scaling-stroke"/></svg></div>`;
     }
     panel.innerHTML = `${html}</div><div class="maps-note">${T('Картинките се обновяват на 5 минути', 'The pictures are renewed every 5 minutes', 'Die Bilder werden alle 5 Minuten erneuert')}</div>`;
