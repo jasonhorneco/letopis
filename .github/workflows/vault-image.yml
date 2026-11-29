@@ -31,6 +31,8 @@ jobs:
           git fetch --depth=1 https://github.com/jasonhorneco/letopis.git "$SOURCE_SHA"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Require a changelog entry for this release
+        run: python3 .github/release_notes.py > release-changes.md
       - name: Build and check exact runtime files
         run: |
           set -euo pipefail
@@ -108,6 +110,8 @@ jobs:
           fi
           {
             printf 'Vault build of Letopis %s. Runtime file checks, HTTP smoke tests, and a disposable save/reopen test passed.\n\n' "$version"
+            cat release-changes.md
+            printf '\n## Image and verification\n\n'
             printf -- '- Unraid update channel: ghcr.io/jasonhorneco/letopis:vault\n'
             printf -- '- Exact image: ghcr.io/jasonhorneco/letopis@%s\n' "$IMAGE_DIGEST"
             printf -- '- [Build and test results](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
