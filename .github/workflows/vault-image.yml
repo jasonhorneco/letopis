@@ -1,0 +1,80 @@
+name: Publish Vault image
+
+on:
+  push:
+    branches: [vault-image-build]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: letopis-vault-publication
+  cancel-in-progress: false
+
+jobs:
+  build-test-publish:
+    if: github.repository == 'jasonhorneco/letopis'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch exact release commit
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          git init .
+          git fetch --depth=1 https://github.com/jasonhorneco/letopis.git "$SOURCE_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Build and check exact runtime files
+        run: |
+          set -euo pipefail
+          (cd overlay; sha256sum --check ../delta.sha)
+          docker build --platform linux/amd64 --pull --network none --tag letopis-vault:ci .
+          docker run --rm --network none --entrypoint sh letopis-vault:ci -c 'cd /app && find CREDITS.md LICENSE package.json dist node_modules/ws -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum' > actual.sha
+          cmp effective.sha actual.sha
+          docker run --rm --network none --entrypoint sh letopis-vault:ci -c 'test "$(stat -c "%a %u:%g" /app/dist/server.js)" = "600 99:100"'
+      - name: Verify save and cold reopen in an empty disposable directory
+        run: |
+          set -euo pipefail
+          data="$(mktemp -d)"
+          sudo chown 99:100 "$data"
+          chmod_root() { sudo chmod 700 "$data"; }
+          chmod_root
+          name=letopis-vault-smoke
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          health() {
+            for try in $(seq 1 45); do
+              if docker exec "$name" wget -qO- http://127.0.0.1:2222/api/health > "$1" 2>/dev/null; then return; fi
+              sleep 2
+            done
+            docker logs "$name" >&2
+            return 1
+          }
+          docker run -d --name "$name" --network none -e LETOPIS_INIT_NEW=1 --mount "type=bind,src=$data,dst=/data" letopis-vault:ci
+          health first-health.json
+          docker exec "$name" wget -qO /dev/null http://127.0.0.1:2222/
+          docker exec "$name" wget -qO /dev/null 'http://127.0.0.1:2222/api/stats?span=1000'
+          docker stop -t 90 "$name"
+          test "$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$name")" = '0 false'
+          sudo test -s "$data/world.json.gz"
+          docker rm "$name"
+          docker run -d --name "$name" --network none --mount "type=bind,src=$data,dst=/data" letopis-vault:ci
+          health reopened-health.json
+          python3 -c 'import json; a=json.load(open("first-health.json")); b=json.load(open("reopened-health.json")); assert a["ok"] and b["ok"] and a["world"]==b["world"] and b["tick"]>=a["tick"]'
+          docker stop -t 90 "$name"
+          test "$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$name")" = '0 false'
+      - name: Publish verified Vault tag
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          repo=ghcr.io/jasonhorneco/letopis
+          revision="vault-$SOURCE_SHA"
+          docker tag letopis-vault:ci "$repo:$revision"
+          docker push "$repo:$revision"
+          docker tag letopis-vault:ci "$repo:vault"
+          docker push "$repo:vault"
+          docker logout ghcr.io

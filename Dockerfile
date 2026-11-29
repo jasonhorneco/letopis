@@ -1,0 +1,16 @@
+FROM ghcr.io/leppermesiah/letopis@sha256:8c1608f14faacaf5d60b63e7f9abdb8ab9aa27fe454d4c301873a0e59a051356
+COPY --chown=99:100 --chmod=0600 ["overlay/LICENSE", "/app/LICENSE"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/mapReader.js", "/app/dist/mapReader.js"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/mapReader.js.map", "/app/dist/mapReader.js.map"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/app.js", "/app/dist/public/app.js"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/app.js.map", "/app/dist/public/app.js.map"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/index.html", "/app/dist/public/index.html"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/sprites/atlas.json", "/app/dist/public/sprites/atlas.json"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/sprites/atlas.webp", "/app/dist/public/sprites/atlas.webp"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/sprites/atlas1.webp", "/app/dist/public/sprites/atlas1.webp"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/sprites/atlas3.webp", "/app/dist/public/sprites/atlas3.webp"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/version.json", "/app/dist/public/version.json"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/server.js", "/app/dist/server.js"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/server.js.map", "/app/dist/server.js.map"]
+COPY --chown=99:100 --chmod=0600 ["overlay/package.json", "/app/package.json"]
+LABEL org.opencontainers.image.source="https://github.com/jasonhorneco/letopis"
