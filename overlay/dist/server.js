@@ -5,6 +5,8 @@ import path3 from "node:path";
 import { Worker } from "node:worker_threads";
 import { tmpdir } from "node:os";
 
+import { statsSpan, statsRows, readStats } from "./stats-query.js";
+
 // src/server/mapHttp.ts
 import path from "node:path";
 import { createGzip, gzipSync } from "node:zlib";
@@ -8845,17 +8847,10 @@ var Store = class {
   }
   /** the first and the last year with numbers */
   statsSpan(world) {
-    const r = this.db.prepare("SELECT MIN(year) a, MAX(year) b FROM stats WHERE world = ?").get(world);
-    return { first: r.a ?? 0, last: r.b ?? 0 };
+    return statsSpan(this.db, world);
   }
   stats(world, max = 400, from = -1e9, to = 1e9) {
-    const rows = this.db.prepare("SELECT tick, year, population, bands, era, techs, villages, born, died, kingdoms, disaster FROM stats WHERE world = ? AND year >= ? AND year <= ? ORDER BY tick").all(world, from, to);
-    if (rows.length <= max) return rows;
-    const step = rows.length / max;
-    const out = [];
-    for (let i = 0; i < max; i++) out.push(rows[Math.floor(i * step)]);
-    out.push(rows[rows.length - 1]);
-    return out;
+    return statsRows(this.db, world, max, from, to);
   }
   chronicle(world, opts) {
     const limit = Math.min(500, opts.limit ?? 60);
@@ -11291,10 +11286,6 @@ function flush(sm = sim) {
   sm.goneQueue = [];
 }
 var defaultStats = /* @__PURE__ */ new WeakMap();
-function readStats(world, from, to, spanYears) {
-  const span = store.statsSpan(world);
-  return { ...span, rows: store.stats(world, 400, from ?? (spanYears === void 0 ? void 0 : span.last - spanYears), to) };
-}
 function statWindows(world) {
   const span = store.statsSpan(world);
   return {
@@ -11517,7 +11508,7 @@ async function handleOwnerRequest(req, res) {
       const bio = (lang === "de" ? BIO_DE : lang === "en" ? BIO_EN : BIO_BG)[url.searchParams.get("name") ?? ""];
       return bio ? json(res, { text: bio[0], facts: bio.slice(1) }) : json(res, { error: "\u043D\u044F\u043C\u0430" }, 404);
     }
-    if (p === "/api/stats") return json(res, readStats(world, q("from"), q("to"), q("span")));
+    if (p === "/api/stats") return json(res, readStats(store.db, world, q("from"), q("to"), q("span")));
     if (p === "/api/worlds") return json(res, store.worlds());
     if (p === "/api/secrets") return json(res, { found: sim2.secretFinds() });
     if (p.startsWith("/api/secret/") && req.method === "POST") {
@@ -11558,7 +11549,7 @@ async function handleOwnerRequest(req, res) {
 }
 var socketDir = mkdtempSync(path3.join(tmpdir(), "letopis-map-"));
 var socketPath = path3.join(socketDir, "owner.sock");
-var reader = new Worker(new URL("./mapReader.js", import.meta.url), { workerData: { socketPath, port: PORT } });
+var reader = new Worker(new URL("./mapReader.js", import.meta.url), { workerData: { socketPath, port: PORT, statsFile: path3.join(DATA, "letopis.db") } });
 var readerFailed = false;
 var acknowledge;
 function readerLost(error) {

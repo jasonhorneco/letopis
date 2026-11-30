@@ -1,5 +1,6 @@
 // src/server/mapReader.ts
 import http from "node:http";
+import { openStatsReader } from "./stats-query.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip as createGzip2 } from "node:zlib";
@@ -88,6 +89,7 @@ function staticFile(p, req, res) {
 // src/server/mapReader.ts
 var port = parentPort;
 var frame;
+var readHistoricalStats;
 var warming = /* @__PURE__ */ new Set();
 function planet(red) {
   return red ? frame.mars : frame.earth;
@@ -231,6 +233,9 @@ var server = http.createServer((req, res) => {
       if (path2 === "/api/stats") {
         if (u.search === "?span=500") return json(res, p.stats[500]);
         if (u.search === "?span=1000") return json(res, p.stats[1e3]);
+        // Query committed history without waiting for the simulation owner.
+        readHistoricalStats ??= openStatsReader(workerData.statsFile);
+        return json(res, readHistoricalStats(p.id, u.searchParams));
       }
     }
     if (path2 === "/api/world") return json(res, m.world);

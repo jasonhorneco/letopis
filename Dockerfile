@@ -12,5 +12,6 @@ COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/sprites/atlas3.webp", "/a
 COPY --chown=99:100 --chmod=0600 ["overlay/dist/public/version.json", "/app/dist/public/version.json"]
 COPY --chown=99:100 --chmod=0600 ["overlay/dist/server.js", "/app/dist/server.js"]
 COPY --chown=99:100 --chmod=0600 ["overlay/dist/server.js.map", "/app/dist/server.js.map"]
+COPY --chown=99:100 --chmod=0600 ["overlay/dist/stats-query.js", "/app/dist/stats-query.js"]
 COPY --chown=99:100 --chmod=0600 ["overlay/package.json", "/app/package.json"]
 LABEL org.opencontainers.image.source="https://github.com/jasonhorneco/letopis"

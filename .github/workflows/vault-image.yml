@@ -41,6 +41,12 @@ jobs:
           docker run --rm --network none --entrypoint sh letopis-vault:ci -c 'cd /app && find CREDITS.md LICENSE package.json dist node_modules/ws -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum' > actual.sha
           cmp effective.sha actual.sha
           docker run --rm --network none --entrypoint sh letopis-vault:ci -c 'test "$(stat -c "%a %u:%g" /app/dist/server.js)" = "600 99:100"'
+      - name: Verify Statistics history without the simulation owner
+        run: |
+          docker run --rm --network none --entrypoint node \
+            -e LETOPIS_TEST_RUNTIME=/app/dist \
+            --mount "type=bind,src=$PWD/tests/stats-history.mjs,dst=/tmp/stats-history.mjs,readonly" \
+            letopis-vault:ci --disable-warning=ExperimentalWarning /tmp/stats-history.mjs
       - name: Verify save and cold reopen in an empty disposable directory
         run: |
           set -euo pipefail

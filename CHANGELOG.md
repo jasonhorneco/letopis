@@ -2,6 +2,12 @@
 
 This records the changes in Vault builds of Letopis. Upstream versions are separate.
 
+## 2.8 - 2026-11-29
+
+- **Statistics:** Historical chart ranges read committed data directly from the map reader instead of waiting for a simulation step to finish. The default chart cache, year bounds, sampling, and Earth/Mars separation are unchanged.
+- **Validation:** The history routes returned the expected data with the simulation owner unavailable, including during an uncommitted write to a disposable database.
+- **Upgrade:** No world reset or database migration. This does not shorten matchmaking itself.
+
 ## 2.7 - 2026-11-29
 
 - **Performance:** Build each band’s pairing shortlist once instead of repeatedly scanning the full band. Pairing rules, candidate order, and random draws are unchanged. Neighbor searches are unchanged.
