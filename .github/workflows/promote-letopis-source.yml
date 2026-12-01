@@ -1,0 +1,39 @@
+name: Promote qualified Letopis source image
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: letopis-vault-publication
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.repository == 'jasonhorneco/letopis' &&
+      github.ref == 'refs/heads/main' &&
+      vars.LETOPIS_SOURCE_PROMOTION_ENABLED == 'true'
+    environment: vault-source-promotion
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install signed Ubuntu registry transport
+        run: sudo apt-get update -q && sudo apt-get install -y skopeo
+      - name: Verify release and promote exact digest
+        env:
+          GH_RELEASE_TOKEN: ${{ github.token }}
+          VAULT_STAGING_USER: ${{ vars.VAULT_STAGING_USER }}
+          VAULT_STAGING_READ: ${{ secrets.VAULT_STAGING_READ }}
+          VAULT_PUBLISH_USER: ${{ vars.VAULT_PUBLISH_USER }}
+          VAULT_PUBLISH_TOKEN: ${{ secrets.VAULT_PUBLISH_TOKEN }}
+          VAULT_RECEIPT: ${{ vars.VAULT_RECEIPT }}
+          VAULT_MIGRATION: ${{ vars.VAULT_MIGRATION }}
+        run: python3 .github/scripts/promote_source.py
