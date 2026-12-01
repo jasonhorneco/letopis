@@ -95,7 +95,7 @@ def verify_release(api, receipt):
     require(release_tag_commit(api, receipt.tag) == receipt.commit, 'release tag points to a different commit')
 
 
-def promote(api, registry, receipt):
+def promote(api, registry, receipt, *, source=None):
     current_main(api, receipt)
     moving = PRODUCTION + ':vault'
     previous = registry.digest(moving)
@@ -112,8 +112,9 @@ def promote(api, registry, receipt):
     if api('releases/tags/' + receipt.tag) is not None:
         verify_release(api, receipt)
 
-    source = f'{STAGING}@{receipt.digest}'
-    require(registry.digest(source) == receipt.digest, 'staging digest differs from qualified receipt')
+    if source is None:
+        source = f'{STAGING}@{receipt.digest}'
+    require(registry.digest(source) == receipt.digest, 'source digest differs from qualified receipt')
     if versioned is None:
         registry.copy(source, receipt.image_tag)
     require(registry.digest(receipt.image_tag) == receipt.digest, 'versioned image digest mismatch')

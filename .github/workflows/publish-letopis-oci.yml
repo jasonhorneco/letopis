@@ -1,0 +1,75 @@
+name: Publish approved Letopis OCI artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      qualification_run:
+        type: string
+        required: true
+        description: Successful qualification run ID
+      qualification_artifact:
+        type: string
+        required: true
+        description: Exact qualified OCI artifact ID
+
+permissions: {}
+
+concurrency:
+  group: letopis-vault-publication
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'jasonhorneco/letopis' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    env:
+      APPROVED_RUN: ${{ inputs.qualification_run }}
+      APPROVED_ARTIFACT: ${{ inputs.qualification_artifact }}
+    outputs:
+      receipt: ${{ steps.verify.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: verify
+        env:
+          GH_ACTIONS_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/publish_oci.py preflight
+
+  publish:
+    needs: verify
+    if: vars.LETOPIS_OCI_PROMOTION_ENABLED == 'true' && needs.verify.outputs.receipt != ''
+    environment: vault-source-promotion
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    env:
+      APPROVED_RUN: ${{ inputs.qualification_run }}
+      APPROVED_ARTIFACT: ${{ inputs.qualification_artifact }}
+      PREFLIGHT: ${{ needs.verify.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Refetch and verify before registry login
+        env:
+          GH_ACTIONS_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/publish_oci.py refetch
+      - name: Install signed Ubuntu registry transport
+        run: sudo apt-get update -q && sudo apt-get install -y skopeo
+      - name: Publish the immutable release and then move Vault
+        env:
+          GH_ACTIONS_TOKEN: ${{ github.token }}
+          GH_PUBLISH_TOKEN: ${{ github.token }}
+          VAULT_OCI_APPROVAL: ${{ vars.VAULT_OCI_APPROVAL }}
+          VAULT_MIGRATION: ${{ vars.VAULT_MIGRATION }}
+        run: python3 .github/scripts/publish_oci.py publish
