@@ -1,4 +1,5 @@
 import { build } from 'esbuild';
+import { journalEngine } from './journal-engine.mjs';
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 // every build gets its own id: the page reloads itself when the server runs a newer build
@@ -27,6 +28,7 @@ await build({
   format: 'esm',
   outdir: 'dist',
   external: ['ws', './stats-query.js'],
+  define: { __LETOPIS_JOURNAL_ENGINE__: JSON.stringify(journalEngine()) },
   sourcemap: true,
 });
 

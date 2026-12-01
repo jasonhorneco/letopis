@@ -1,0 +1,73 @@
+name: Letopis isolated native Update rehearsal
+on:
+  push:
+    branches: [test/native-unraid-journal-20261201]
+permissions: {}
+concurrency:
+  group: letopis-isolated-native-20261201
+  cancel-in-progress: false
+jobs:
+  images:
+    if: github.repository == 'jasonhorneco/letopis' && github.ref == 'refs/heads/test/native-unraid-journal-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REPO: ghcr.io/jasonhorneco/letopis
+      PREFIX: dev-journal-native-20261201-01
+      ENGINE: 691a52c11caf987c9af3cb87740af9a8348b73fddb912345c04b03ff46340774
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and verify both code-only images before login
+        shell: bash
+        run: |
+          set -euo pipefail
+          context=$(mktemp -d)
+          git archive HEAD | tar -xf - -C "$context"
+          cd "$context"
+          node --input-type=module -e 'import {journalEngine} from "./journal-engine.mjs"; if(journalEngine() !== process.env.ENGINE) throw Error("replay engine mismatch")'
+          declare -A server_sha
+          for arm in a b; do
+            image="$REPO:$PREFIX-$arm"
+            docker buildx build --platform linux/amd64 --load --build-arg "LETOPIS_CHANNEL=dev" --build-arg "LETOPIS_BUILD=$PREFIX-$arm" --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "io.letopis.test.journal-engine=$ENGINE" --label "io.letopis.test.native-arm=$arm" --tag "$image" "$context"
+            server_sha[$arm]=$(docker run --rm --pull=never --network none --entrypoint node "$image" --input-type=module -e '
+              import assert from "node:assert/strict";
+              import { readFileSync } from "node:fs";
+              import { createHash } from "node:crypto";
+              const [build,engine]=process.argv.slice(1);
+              assert.equal(JSON.parse(readFileSync("/app/dist/public/version.json","utf8")).build,build);
+              assert.equal(process.version,"v22.20.0");
+              const server=readFileSync("/app/dist/server.js");
+              assert.ok(server.includes(Buffer.from(engine)));
+              console.log(createHash("sha256").update(server).digest("hex"));
+            ' "$PREFIX-$arm" "$ENGINE")
+          done
+          test "${server_sha[a]}" = "${server_sha[b]}"
+          echo "Identical verified backend SHA-256: ${server_sha[a]}"
+          test "$(docker image inspect -f '{{.Id}}' "$REPO:$PREFIX-a")" != "$(docker image inspect -f '{{.Id}}' "$REPO:$PREFIX-b")"
+      - name: Publish unique test images and set only the Dev alias to A
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arm in a b current; do
+            ref="$REPO:$PREFIX-$arm"
+            if result=$(docker buildx imagetools inspect "$ref" 2>&1); then
+              echo "Ref already exists: $ref" >&2; exit 1
+            fi
+            printf '%s\n' "$result" | grep -Eqi 'not found|manifest unknown|name unknown' || { printf '%s\n' "$result" >&2; exit 1; }
+          done
+          docker push "$REPO:$PREFIX-a"
+          docker push "$REPO:$PREFIX-b"
+          docker tag "$REPO:$PREFIX-a" "$REPO:$PREFIX-current"
+          docker push "$REPO:$PREFIX-current"
+          for arm in a b current; do docker buildx imagetools inspect "$REPO:$PREFIX-$arm"; done

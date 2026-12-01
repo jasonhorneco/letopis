@@ -15,7 +15,7 @@ export class Store {
     }
   }
 
-  constructor(file: string) {
+  constructor(file: string, preserveChronicle = false) {
     this.db = new DatabaseSync(file);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -45,7 +45,7 @@ export class Store {
     // v1.33: and in German
     if (!cols.some((c) => c.name === 'de')) this.db.exec('ALTER TABLE chronicle ADD COLUMN de TEXT');
     // v1.14: new bands are no longer written in the chronicle (their card says who founded them)
-    this.db.exec("DELETE FROM chronicle WHERE kind IN ('split', 'colony')");
+    if (!preserveChronicle) this.db.exec("DELETE FROM chronicle WHERE kind IN ('split', 'colony')");
   }
 
   /** the chronicle keeps only the last `years` years; the great moments (importance 3) and found secrets stay forever */
@@ -72,23 +72,23 @@ export class Store {
     return row ? JSON.parse(row.json) : null;
   }
 
-  addEvents(world: string, events: ChronicleEntry[]) {
+  addEvents(world: string, events: ChronicleEntry[], nested = false) {
     if (!events.length) return;
     const st = this.db.prepare('INSERT OR REPLACE INTO chronicle (world, id, tick, year, kind, importance, text, kids, person, band, refs, en, de) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)');
-    this.db.exec('BEGIN');
+    this.db.exec(nested ? 'SAVEPOINT lab_batch' : 'BEGIN');
     for (const e of events) {
       st.run(world, e.id, e.tick, Math.floor(e.year), e.kind, e.importance, e.text, e.kids ?? null, e.personId ?? null, e.bandId ?? null,
         e.refs?.length ? JSON.stringify(e.refs) : null, e.en ? JSON.stringify(e.en) : null, e.de ? JSON.stringify(e.de) : null);
     }
-    this.db.exec('COMMIT');
+    this.db.exec(nested ? 'RELEASE lab_batch' : 'COMMIT');
   }
 
-  addDead(world: string, dead: DeadRecord[]) {
+  addDead(world: string, dead: DeadRecord[], nested = false) {
     if (!dead.length) return;
     const st = this.db.prepare('INSERT OR REPLACE INTO dead VALUES (?,?,?)');
-    this.db.exec('BEGIN');
+    this.db.exec(nested ? 'SAVEPOINT lab_batch' : 'BEGIN');
     for (const d of dead) st.run(world, d.id, JSON.stringify(d));
-    this.db.exec('COMMIT');
+    this.db.exec(nested ? 'RELEASE lab_batch' : 'COMMIT');
   }
 
   /**
@@ -195,29 +195,31 @@ export class Store {
     return { total: r.total, big: r.big ?? 0 };
   }
 
-  startWorld(id: string) {
-    this.db.prepare('INSERT OR IGNORE INTO worlds VALUES (?,?,NULL,NULL)').run(id, Date.now());
+  startWorld(id: string, at = Date.now()) {
+    this.db.prepare('INSERT OR IGNORE INTO worlds VALUES (?,?,NULL,NULL)').run(id, at);
   }
 
   endWorld(id: string, summary: string) {
     this.db.prepare('UPDATE worlds SET ended = ?, summary = ? WHERE id = ?').run(Date.now(), summary, id);
   }
 
-  replaceWorld(previous: string, next: string, summary: string) {
-    this.db.exec('PRAGMA synchronous = FULL');
-    this.db.exec('BEGIN IMMEDIATE');
+  replaceWorld(previous: string, next: string, summary: string, nested = false) {
+    if (!nested) {
+      this.db.exec('PRAGMA synchronous = FULL');
+      this.db.exec('BEGIN IMMEDIATE');
+    }
     try {
       const active = this.db.prepare("SELECT id FROM worlds WHERE ended IS NULL AND id NOT GLOB '*-mars'").all();
       if (active.length !== 1 || active[0].id !== previous) throw new Error('Active Earth changed during rollover');
       this.endWorld(previous, summary);
       this.endWorld(previous + '-mars', summary);
       this.db.prepare('INSERT INTO worlds (id, started) VALUES (?, ?)').run(next, Date.now());
-      this.db.exec('COMMIT');
+      if (!nested) this.db.exec('COMMIT');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      if (!nested) this.db.exec('ROLLBACK');
       throw error;
     } finally {
-      this.db.exec('PRAGMA synchronous = NORMAL');
+      if (!nested) this.db.exec('PRAGMA synchronous = NORMAL');
     }
   }
 

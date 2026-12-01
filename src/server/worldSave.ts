@@ -8,12 +8,18 @@ import { createGunzip, createGzip } from 'node:zlib';
 import { parseChunked, stringifyChunked } from '@discoveryjs/json-ext';
 import { Simulation, type SimState } from './sim/sim';
 import { Store } from './db';
+import { stageChecksum } from './checkpointStream';
 
 export const EARTH = 'world.json.gz';
 export const MARS = 'mars.json.gz';
 const CHUNK = 64 * 1024;
 const pairJournal = 'planet-checkpoint.json';
 const rolloverPrefix = 'world-rollover-';
+// Old loaders recognize this reserved name as an invalid rollover and refuse startup.
+export const devJournalGuard = 'world-rollover-journal-active-v1.json.gz';
+export const onlineJournalGuard = 'world-rollover-journal-online-v1.json.gz';
+export const stampedJournalGuard = 'world-rollover-journal-engine-v1.json.gz';
+export const journalGuards = [devJournalGuard, onlineJournalGuard, stampedJournalGuard];
 
 class WrongWorld extends Error {}
 
@@ -59,11 +65,16 @@ export function copyWorldFile(source: string, destination: string) {
   return replaceFile(destination, temp => copyFile(source, temp));
 }
 
-export async function writeWorld(file: string, state: SimState) {
-  await replaceFile(file, temp => pipeline(
-    Readable.from(stringifyChunked(state, { highWaterMark: CHUNK }), { objectMode: false }),
-    createGzip(), createWriteStream(temp),
-  ));
+export function writeWorld(file: string, state: SimState): Promise<void>;
+export function writeWorld(file: string, state: SimState, verifyStage: true): Promise<string>;
+export async function writeWorld(file: string, state: SimState, verifyStage?: true): Promise<string | void> {
+  const check = verifyStage ? await stageChecksum(file) : undefined;
+  await replaceFile(file, temp => {
+    const input = Readable.from(stringifyChunked(state, { highWaterMark: CHUNK }), { objectMode: false });
+    if (!check) return pipeline(input, createGzip(), createWriteStream(temp));
+    return pipeline(input, createGzip(), check.stream, createWriteStream(temp));
+  });
+  return check?.digest();
 }
 
 export async function readWorld(file: string, id: string, mars = false): Promise<SimState> {
@@ -182,16 +193,19 @@ export async function publishSuccessor(data: string, from: string) {
 
 type Loaded = { earth: Simulation; mars: Simulation | null; finish?: (store: Store) => Promise<void>; fresh?: boolean };
 
-function openPlanets(earth: SimState, mars: SimState | null): Loaded {
+function openPlanets(earth: SimState, mars: SimState | null, allowJournal = false): Loaded {
   if (mars && mars.tick !== earth.tick) throw new Error('Earth and Mars checkpoints have different ticks');
-  const loaded = { earth: new Simulation(earth), mars: mars ? new Simulation(mars) : null };
+  const loaded = { earth: new Simulation(earth, undefined, allowJournal), mars: mars ? new Simulation(mars, undefined, allowJournal) : null };
   loaded.earth.use();
   return loaded;
 }
 
-export async function loadPlanets(data: string): Promise<Loaded> {
+export async function loadPlanets(data: string, devJournal = false, journalBase?: { world: string; mars: boolean }): Promise<Loaded> {
   const entries = present(data) ? readdirSync(data) : [];
-  const expected = process.env.LETOPIS_EXPECT_WORLD_ID;
+  if (journalGuards.some(name => entries.includes(name)) && !devJournal) {
+    throw new Error('Pending Dev journal. Recover it before starting in legacy mode.');
+  }
+  const expected = journalBase?.world ?? process.env.LETOPIS_EXPECT_WORLD_ID;
   const day = process.env.LETOPIS_RECOVER_SNAPSHOT;
   if (day && !/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error('LETOPIS_RECOVER_SNAPSHOT requires YYYY-MM-DD');
   const db = path.join(data, 'letopis.db');
@@ -213,7 +227,7 @@ export async function loadPlanets(data: string): Promise<Loaded> {
   const marsId = id + '-mars';
   const marsRow = rows.find(r => r.id === marsId);
   const earthFile = path.join(data, EARTH), redFile = path.join(data, MARS), journal = path.join(data, pairJournal);
-  const rollovers = entries.filter(n => n.startsWith(rolloverPrefix) && n.endsWith('.json.gz'));
+  const rollovers = entries.filter(n => !journalGuards.includes(n) && n.startsWith(rolloverPrefix) && n.endsWith('.json.gz'));
   if (rollovers.length > 1) throw new Error('Multiple staged world transitions');
   if (rollovers.length) {
     const from = rollovers[0].slice(rolloverPrefix.length, -'.json.gz'.length);
@@ -252,8 +266,8 @@ export async function loadPlanets(data: string): Promise<Loaded> {
     const earth = await readWorld(earthFile, id);
     if (rollovers.length && earth.people.length) throw new WrongWorld('Unexpected rollover for a populated Earth');
     const red = present(redFile) ? await readWorld(redFile, marsId, true) : null;
-    if (!!red !== (marsRow?.ended === null)) throw new Error('Mars file and active Chronicle row disagree');
-    return openPlanets(earth, red);
+    if (!!red !== (journalBase?.mars ?? (marsRow?.ended === null))) throw new Error('Mars file and active Chronicle row disagree');
+    return openPlanets(earth, red, devJournal && entries.includes(onlineJournalGuard));
   } catch (error) {
     if (!day || error instanceof WrongWorld || rollovers.length) throw error;
     // A dated snapshot is an explicit fallback and must prove the same single world and planet pair.

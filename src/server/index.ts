@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
-import { Worker } from 'node:worker_threads';
+import { Worker, isMainThread, workerData } from 'node:worker_threads';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { json } from './mapHttp';
@@ -9,6 +9,8 @@ import { planetFrame, type PublishedFrame, type SecretUpdate } from './mapFrame'
 import { readStats } from './stats-query.js';
 import { Simulation } from './sim/sim';
 import { Store } from './db';
+import { JournalStageCapacityError } from './checkpointStream';
+import { checkpointReceipt, convertUnstamped, openDevJournal, stepJournal } from './devJournal';
 import { EARTH, MARS, copyWorldFile, loadPlanets, publishSuccessor, savePlanets, stageSuccessor, writeWorld } from './worldSave';
 import { View, localPerson, viewFor, worldInfoFor } from './views';
 import { minimap } from './minimap';
@@ -22,6 +24,30 @@ const PORT = Number(process.env.LETOPIS_PORT ?? 2222);
 const DATA = path.resolve(process.env.LETOPIS_DATA ?? '/data');
 const SPEED = Math.max(0.01, Number(process.env.LETOPIS_SPEED ?? 1)); // only for testing: 100 = 100x faster
 const SAVE_EVERY_MS = 2 * 60 * 1000;
+const journalMode = process.env.LETOPIS_DEV_JOURNAL === '1';
+const drainOnly = process.env.LETOPIS_DEV_JOURNAL_DRAIN_ONLY === '1';
+if (drainOnly && !journalMode) throw new Error('Drain requires Dev journal mode');
+
+if (journalMode && isMainThread) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'letopis-map-'));
+  process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+  // The owner and its reader share this process. A busy owner cannot delay
+  // this thread, and no worker survives to commit after process exit.
+  const migration = new AbortController();
+  const stopMigration = () => migration.abort();
+  process.on('SIGTERM', stopMigration);
+  process.on('SIGINT', stopMigration);
+  await convertUnstamped(DATA, migration.signal);
+  if (migration.signal.aborted) process.exit(0);
+  process.off('SIGTERM', stopMigration);
+  process.off('SIGINT', stopMigration);
+  const stop = () => process.exit(0);
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  const owner = new Worker(new URL(import.meta.url), { workerData: { dir } });
+  owner.on('error', (error: Error) => { console.error(error); process.exit(1); });
+  await new Promise<never>(() => owner.on('exit', code => process.exit(code || (drainOnly ? 0 : 1))));
+}
 
 const SNAP_DIR = path.join(DATA, 'snapshots');
 const STATE_FILE = path.join(DATA, EARTH);
@@ -59,15 +85,20 @@ async function snapshotDay() {
   log(`Снимка на света: ${day} (пазят се ${keep.size})`);
 }
 
+const journalBoot = journalMode ? await openDevJournal(DATA, drainOnly) : null;
+const journal = journalBoot?.journal;
+if (drainOnly) process.exit(0);
+
 async function boot() {
   // Validate both planets and their Chronicle identity before Store runs its migrations.
-  const loaded = await loadPlanets(DATA);
+  const loaded = journalBoot?.loaded ?? await loadPlanets(DATA);
   mkdirSync(path.join(DATA, 'archive'), { recursive: true });
   mkdirSync(SNAP_DIR, { recursive: true });
   if (loaded.fresh) await writeWorld(STATE_FILE, loaded.earth.use().serialize());
-  const store = new Store(path.join(DATA, 'letopis.db'));
+  const store = new Store(path.join(DATA, 'letopis.db'), !!journal);
   await loaded.finish?.(store);
   store.startWorld(loaded.earth.s.worldId);
+  journal?.attach(store);
   log(loaded.fresh ? 'Created world' : 'Resumed world', loaded.earth.s.worldId,
     'tick', loaded.earth.s.tick, 'population', loaded.earth.s.people.length);
   return { sim: loaded.earth, mars: loaded.mars, store };
@@ -110,10 +141,10 @@ async function save() {
   log('Saved world', earth.worldId, 'tick', earth.tick);
 }
 
-function flush(sm: Simulation = sim) {
-  store.addEvents(sm.s.worldId, sm.events);
+function flush(sm: Simulation = sim, nested = false) {
+  store.addEvents(sm.s.worldId, sm.events, nested);
   discoveries.written(sm.s, sm.events);
-  store.addDead(sm.s.worldId, sm.deadQueue);
+  store.addDead(sm.s.worldId, sm.deadQueue, nested);
   sm.deadQueue = [];
   store.addGoneBands(sm.s.worldId, sm.goneQueue);
   sm.goneQueue = [];
@@ -164,6 +195,21 @@ function carry() {
 
 const CHRONICLE_YEARS = 100;
 let lastSave = Date.now();
+let rebase: Promise<void> | undefined;
+
+function requestRebase() {
+  if (!journal || !journal.used || journal.stagingBlocked || rebase || stopping ||
+      (!journal.needsRebase && Date.now() - lastSave <= SAVE_EVERY_MS)) return;
+  rebase = exclusive(() => journal.stage(sim, mars))
+    .then(staged => journal.promote(staged))
+    .then(() => { lastSave = Date.now(); })
+    .catch(error => {
+      if (!(error instanceof JournalStageCapacityError)) fatal(error);
+      journal.stagingBlocked = true;
+      log(error.message, 'committed map remains available; new mutations are paused');
+    })
+    .finally(() => { rebase = undefined; });
+}
 let pendingEvents: TickMessage['events'] = [];
 let marsPending: TickMessage['events'] = [];
 
@@ -181,53 +227,73 @@ function schedule(operation: () => Promise<void>, delay: number) {
 
 async function tick() {
   if (stopping) return;
+  if (journal?.full) {
+    requestRebase();
+    if (!journal.stagingBlocked) schedule(tick, 250);
+    return;
+  }
   const started = Date.now();
   const hadMars = !!mars;
   dirty = true;
   try {
-    sim.use().step();
-    if (mars) mars.use().step();
-    carry();
+    if (journal) {
+      mars = stepJournal(sim, mars, started);
+      if (!hadMars && mars) bindLookup();
+    }
+    else {
+      sim.use().step();
+      if (mars) mars.use().step();
+      carry();
+    }
     if (sim.grew) infos.delete(sim);
-    pendingEvents = sim.events;
-    flush();
-    sim.events = [];
-    if (mars) {
-      marsPending = mars.events;
-      flush(mars);
-      mars.events = [];
-    }
-    // a short chronicle: the last 100 years, plus the great discoveries and moments for ever
-    if (sim.s.tick % 12 === 6) {
-      for (const planet of mars ? [sim, mars] : [sim]) {
-        const cutoff = Math.floor(planet.year) - CHRONICLE_YEARS;
-        store.prune(planet.s.worldId, cutoff);
-        discoveries.pruned(planet.s, cutoff);
+    const persist = () => {
+      if (journal && !hadMars && mars) store.startWorld(mars.s.worldId, mars.s.startedAt);
+      pendingEvents = sim.events;
+      flush(sim, !!journal);
+      sim.events = [];
+      if (mars) {
+        marsPending = mars.events;
+        flush(mars, !!journal);
+        mars.events = [];
       }
+      // Keep periodic Chronicle pruning and yearly stats in the same tick commit.
+      if (sim.s.tick % 12 === 6) {
+        for (const planet of mars ? [sim, mars] : [sim]) {
+          const cutoff = Math.floor(planet.year) - CHRONICLE_YEARS;
+          store.prune(planet.s.worldId, cutoff);
+          discoveries.pruned(planet.s, cutoff);
+        }
+      }
+      if (sim.s.tick % 12 === 0) {
+        addStat(sim);
+        if (mars) addStat(mars);
+      }
+    };
+    if (journal) journal.commit({ kind: 'tick', at: started }, checkpointReceipt(sim, mars), persist);
+    else {
+      persist();
+      cleanDb();
     }
-    if (sim.s.tick % 12 === 0) {
-      addStat(sim);
-      if (mars) addStat(mars);
-    }
-    cleanDb();
     await publishFrame();
     pendingEvents = [];
     marsPending = [];
     sim.grew = null;
+    if (mars) mars.grew = null;
   } catch (e) {
     // An in-place step cannot roll back. Keep the last durable checkpoint intact.
     fatal(e);
   }
   if (allExtinct()) {
-    await save();
+    if (!journal) await save();
     schedule(restartWorld, 60_000);
     return;
   }
-  if ((!hadMars && mars) || Date.now() - lastSave > SAVE_EVERY_MS) {
+  if (!journal && ((!hadMars && mars) || Date.now() - lastSave > SAVE_EVERY_MS)) {
     await save();
     lastSave = Date.now();
     await snapshotDay();
   }
+  requestRebase();
   schedule(tick, Math.max(5, sim.tickMs(SPEED) - (Date.now() - started)));
 }
 
@@ -254,10 +320,13 @@ function allExtinct() {
 
 async function restartWorld() {
   if (stopping) return;
-  await save();
+  if (journal) {
+    if (rebase) { schedule(restartWorld, 250); return; }
+    if (journal.used) await journal.promote(await journal.stage(sim, mars));
+  } else await save();
   const old = sim.s.worldId;
   const summary = `Угасна в ${Math.floor(sim.year)} г. след ${sim.s.totalBorn} родени.`;
-  store.addEvents(old, [{
+  const writeEnd = (nested = false) => store.addEvents(old, [{
     id: sim.s.nextEventId, tick: sim.s.tick, year: sim.year, kind: 'end', importance: 3,
     text: 'Последният човек на този свят си отиде. Летописът се затваря. Скоро ще започне нов свят.',
     kids: 'Хората на този свят изчезнаха. Но скоро ще започне нов свят!',
@@ -265,18 +334,27 @@ async function restartWorld() {
       kids: 'The people of this world are gone. But a new world will begin soon!' },
     de: { text: 'Der letzte Mensch dieser Welt ist gestorben. Die Chronik schließt sich. Bald beginnt eine neue Welt.',
       kids: 'Die Menschen dieser Welt sind verschwunden. Aber bald beginnt eine neue Welt!' },
-  }]);
+  }], nested);
+  if (!journal) writeEnd();
   const next = new Simulation(null);
-  await stageSuccessor(DATA, old, next.use().serialize());
-  store.replaceWorld(old, next.s.worldId, summary);
-  await publishSuccessor(DATA, old);
+  if (journal) {
+    await journal.rollover(sim, next, () => {
+      writeEnd(true);
+      store.replaceWorld(old, next.s.worldId, summary, true);
+      flush(next, true);
+    });
+  } else {
+    await stageSuccessor(DATA, old, next.use().serialize());
+    store.replaceWorld(old, next.s.worldId, summary);
+    await publishSuccessor(DATA, old);
+  }
   sim = next;
   mars = null;
   dirty = false;
   lastSave = Date.now();
   bindLookup();
   infos.clear();
-  flush();
+  if (!journal) flush();
   sim.events = [];
   await publishFrame();
   schedule(tick, 0);
@@ -352,11 +430,25 @@ async function handleOwnerRequest(req: http.IncomingMessage, res: http.ServerRes
     if (p === '/api/worlds') return json(res, store.worlds());
     if (p === '/api/secrets') return json(res, { found: sim2.secretFinds() });
     if (p.startsWith('/api/secret/') && req.method === 'POST') {
-      const r = stopping ? null : sm.findSecret(Number(p.split('/').pop()));
+      const k = Number(p.split('/').pop());
+      if (journal?.full && !sm.secretFinds().some(secret => secret.k === k)) {
+        return json(res, { error: 'Dev journal is rebasing; retry shortly' }, 503);
+      }
+      const at = journal ? Date.now() : undefined;
+      const r = stopping ? null : sm.findSecret(k, at);
       if (r?.first) {
         dirty = true;
+        if (journal) {
+          try {
+            journal.commit({ kind: 'secret', mars: onMars, k, at: at! }, checkpointReceipt(sim, mars, r), () => {
+              flush(sm, true);
+              sm.events = [];
+            });
+          } catch (error) { fatal(error); }
+        }
         if (!readerFailed) await sendToReader({ secretUpdate: { red: onMars, world, found: sm.secretFinds() } });
       }
+      requestRebase();
       return r ? json(res, r) : json(res, { error: 'няма такава тайна' }, 404);
     }
     if (p.startsWith('/api/tree/')) {
@@ -389,7 +481,7 @@ async function handleOwnerRequest(req: http.IncomingMessage, res: http.ServerRes
 
 // Only the reader owns the public listener. The simulation retains every mutation,
 // the Chronicle and all checkpoint operations on its original serial queue.
-const socketDir = mkdtempSync(path.join(tmpdir(), 'letopis-map-'));
+const socketDir = journalMode ? workerData.dir as string : mkdtempSync(path.join(tmpdir(), 'letopis-map-'));
 const socketPath = process.platform === 'win32'
   ? '\\\\.\\pipe\\letopis-' + randomUUID()
   : path.join(socketDir, 'owner.sock');
@@ -405,7 +497,7 @@ function readerLost(error: Error) {
 }
 reader.on('error', readerLost);
 reader.on('exit', code => readerLost(new Error('Map reader exited: ' + code)));
-process.on('exit', () => rmSync(socketDir, { recursive: true, force: true }));
+if (!journal) process.on('exit', () => rmSync(socketDir, { recursive: true, force: true }));
 
 async function sendToReader(message: PublishedFrame | SecretUpdate, transfer?: ArrayBuffer[]) {
   const accepted = new Promise<void>(resolve => { acknowledge = resolve; });
@@ -434,6 +526,7 @@ async function publishFrame() {
 }
 function shutdown() {
   if (stopping) return;
+  if (journal) process.exit(readerFailed ? 1 : 0);
   stopping = true;
   clearTimeout(timer);
   server.close();
@@ -451,10 +544,11 @@ process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
 server.listen(socketPath, () => {
-  flush();
+  if (!journal) flush();
   sim.events = [];
   reader.once('message', (port: number) => {
     log('Letopis listening', port);
+    requestRebase();
     const extinct = allExtinct();
     schedule(extinct ? restartWorld : tick, extinct ? 60_000 : 0);
   });

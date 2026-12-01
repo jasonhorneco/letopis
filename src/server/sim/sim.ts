@@ -132,6 +132,7 @@ export interface Kingdom {
 
 /** Everything in here is saved to disk. */
 export interface SimState {
+  journalRuntime?: { version: 1; fogChecked: boolean; woodGone: number[] };
   version: 1;
   /** the maps opened so far, when ships found more than the first (from v1.90.2), and the year of the last one */
   grid?: Grid;
@@ -272,12 +273,23 @@ export class Simulation {
   /** set by the server so that dead people's names can be looked up */
   lookupDead: (id: number) => DeadRecord | null = () => null;
 
-  constructor(state: SimState | null, seed?: number) {
+  constructor(state: SimState | null, seed?: number, allowJournal = false) {
     if (state) {
       this.s = state;
       setWorldSize(state.size ?? OLD_SIZE);
-      for (const b of state.bands) b.name = fixBandName(b.name);
-      state.usedBands = state.usedBands.map(fixBandName);
+      const runtime = state.journalRuntime;
+      if (runtime) {
+        if (!allowJournal || runtime.version !== 1 || typeof runtime.fogChecked !== 'boolean' ||
+            !Array.isArray(runtime.woodGone) || !runtime.woodGone.every(Number.isSafeInteger)) {
+          throw new Error('Unsupported journal checkpoint runtime');
+        }
+        this.fogChecked = runtime.fogChecked;
+        this.woodGone = new Set(runtime.woodGone);
+        delete state.journalRuntime;
+      } else {
+        for (const b of state.bands) b.name = fixBandName(b.name);
+        state.usedBands = state.usedBands.map(fixBandName);
+      }
       this.t = state.planet === 'mars' ? generateMars(state.seed) : state.grid ? buildTerrain(state.seed, state.size ?? OLD_SIZE, state.grid) : generateTerrain(state.seed);
       this.regions = this.landRegions();
       this.rng = new Rng(state.rng);
@@ -290,7 +302,7 @@ export class Simulation {
       if (state.planet === 'mars') { this.treeKind.fill(0); this.trees.fill(0); }
       this.roads = state.roads ? new Uint8Array(Buffer.from(state.roads, 'base64')) : new Uint8Array(W * H);
       if (this.roads.length !== W * H) this.roads = new Uint8Array(W * H);
-      this.dryCamps();
+      if (!runtime) this.dryCamps();
     } else {
       const sd = seed ?? Math.floor(Math.random() * 2 ** 31);
       setWorldSize(NEW_SIZE);
@@ -2848,12 +2860,12 @@ export class Simulation {
   }
 
   /** someone watching found secret k: the first find goes into the chronicle */
-  findSecret(k: number): { first: boolean; found: number; at: number } | null {
+  findSecret(k: number, capturedAt?: number): { first: boolean; found: number; at: number } | null {
     if (!Number.isInteger(k) || k < 0 || k >= SECRET_COUNT) return null;
     const list = this.secretFinds();
     const had = list.find((f) => f.k === k);
     if (had) return { first: false, found: list.length, at: had.at };
-    const at = Date.now();
+    const at = capturedAt ?? Date.now();
     list.push({ k, at });
     this.s.secrets = list;
     const kind = SECRET_KINDS[k % SECRET_KINDS.length];
@@ -2887,17 +2899,30 @@ export class Simulation {
     return this.s;
   }
 
+  /** Only used while the owner holds mutations at a committed boundary. */
+  serializeJournal(): SimState {
+    return {
+      ...this.s, rng: this.rng.s,
+      plants: Array.from(this.t.plants, v => v * 100),
+      game: Array.from(this.t.game, v => v * 100),
+      explored: this.exploredB64(),
+      trees: Buffer.from(this.trees).toString('base64'),
+      roads: Buffer.from(this.roads).toString('base64'),
+      journalRuntime: { version: 1, fogChecked: this.fogChecked, woodGone: [...this.woodGone] },
+    };
+  }
+
   get mars(): boolean {
     return this.s.planet === 'mars';
   }
 
   /** the second world: empty until the first ship lands; the same size and calendar as the Earth */
-  static newMars(earth: Simulation): Simulation {
+  static newMars(earth: Simulation, startedAt = Date.now()): Simulation {
     const seed = (earth.s.seed ^ 0x6d617273) >>> 0;
     const st: SimState = {
       version: 1, worldId: `${earth.s.worldId}-mars`, seed, size: earth.s.size ?? OLD_SIZE, tick: earth.s.tick,
       rng: new Rng(seed).s, nextPersonId: 1, nextBandId: 1, nextEventId: 1, people: [], bands: [], usedPlaces: [], usedBands: [],
-      discovered: [...earth.s.discovered], totalBorn: 0, totalDied: 0, era: earth.s.era, startedAt: Date.now(), milestone: 0,
+      discovered: [...earth.s.discovered], totalBorn: 0, totalDied: 0, era: earth.s.era, startedAt, milestone: 0,
       plants: [], game: [], explored: '', planet: 'mars',
     };
     return new Simulation(st);
