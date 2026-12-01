@@ -28,3 +28,9 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm run build
+      - name: Checkpoint startup and cold reopen
+        run: node --disable-warning=ExperimentalWarning scripts/checkpoint-port.test.mjs
+      - name: Settlement geometry and bounded work
+        run: |
+          ./node_modules/.bin/esbuild scripts/spectator-geometry-test.mjs --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/letopis-geometry-test.mjs"
+          node --test "$RUNNER_TEMP/letopis-geometry-test.mjs"
