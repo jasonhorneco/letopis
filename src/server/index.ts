@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { json } from './mapHttp';
 import { planetFrame, type PublishedFrame, type SecretUpdate } from './mapFrame';
 import { readStats } from './stats-query.js';
+import { startupTiming } from './startupTiming';
 import { Simulation } from './sim/sim';
 import { Store } from './db';
 import { EARTH, MARS, copyWorldFile, loadPlanets, publishSuccessor, savePlanets, stageSuccessor, writeWorld } from './worldSave';
@@ -61,19 +62,24 @@ async function snapshotDay() {
 
 async function boot() {
   // Validate both planets and their Chronicle identity before Store runs its migrations.
+  startupTiming?.mark('boot');
   const loaded = await loadPlanets(DATA);
   mkdirSync(path.join(DATA, 'archive'), { recursive: true });
   mkdirSync(SNAP_DIR, { recursive: true });
   if (loaded.fresh) await writeWorld(STATE_FILE, loaded.earth.use().serialize());
+  startupTiming?.mark('chronicle_open');
   const store = new Store(path.join(DATA, 'letopis.db'));
+  if (loaded.finish) startupTiming?.mark('chronicle_recovery');
   await loaded.finish?.(store);
+  startupTiming?.mark('chronicle_register');
   store.startWorld(loaded.earth.s.worldId);
+  startupTiming?.mark('world_loaded');
   log(loaded.fresh ? 'Created world' : 'Resumed world', loaded.earth.s.worldId,
     'tick', loaded.earth.s.tick, 'population', loaded.earth.s.people.length);
   return { sim: loaded.earth, mars: loaded.mars, store };
 }
 
-let { sim, mars, store } = await boot();
+let { sim, mars, store } = await boot().catch(fatal);
 const discoveries = new DiscoveryCache(world => store.discoveryRows(world));
 /** the world as each view sees it, made once and kept until the world grows */
 const infos = new Map<Simulation, Map<string, WorldInfo>>();
@@ -171,6 +177,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 let stopping = false;
 
 function fatal(error: unknown): never {
+  startupTiming?.failed();
   console.error('Letopis stopped:', error);
   process.exit(1);
 }
@@ -399,6 +406,7 @@ let acknowledge: (() => void) | undefined;
 function readerLost(error: Error) {
   if (readerFailed) return;
   readerFailed = true;
+  startupTiming?.failed();
   console.error('Map reader unavailable; checkpointing the simulation owner', error);
   acknowledge?.();
   shutdown();
@@ -417,9 +425,11 @@ async function sendToReader(message: PublishedFrame | SecretUpdate, transfer?: A
 
 async function publishFrame() {
   if (readerFailed) return;
+  startupTiming?.mark('first_frame_build');
   const earth = planetFrame(sim.use(), SPEED, pendingEvents, store, infoFor, discoveries.read(sim.s), panelStats(sim));
   const red = mars ? planetFrame(mars.use(), SPEED, marsPending, store, infoFor, discoveries.read(mars.s), panelStats(mars)) : null;
   sim.use();
+  startupTiming?.mark('first_frame_publish');
   const accepted = sendToReader({ earth, mars: red, grew: sim.grew }, red ? [earth.rows.buffer, red.rows.buffer] : [earth.rows.buffer]);
   for (const planet of red ? [sim, mars!] : [sim]) {
     planet.treeChanges = [];
@@ -450,10 +460,14 @@ function shutdown() {
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
+server.on('error', fatal);
+startupTiming?.mark('owner_socket_wait');
 server.listen(socketPath, () => {
+  startupTiming?.mark('owner_socket_ready');
   flush();
   sim.events = [];
   reader.once('message', (port: number) => {
+    startupTiming?.ready();
     log('Letopis listening', port);
     const extinct = allExtinct();
     schedule(extinct ? restartWorld : tick, extinct ? 60_000 : 0);
