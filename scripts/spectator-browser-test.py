@@ -1,6 +1,7 @@
 """Run the exact spectator viewer from the normal build, with synthetic HTTP and WebSocket responses."""
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 import mimetypes
 from io import BytesIO
 import json
@@ -284,7 +285,7 @@ if __name__ == '__main__':
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server, sync_playwright() as pw:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        browser = pw.chromium.launch(executable_path='/usr/bin/chromium', args=[
+        browser = pw.chromium.launch(executable_path=os.environ.get('LETOPIS_CHROMIUM_PATH'), args=[
             '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-dev-shm-usage',
             '--disable-background-networking', '--num-raster-threads=2', '--no-proxy-server'])
         try:
