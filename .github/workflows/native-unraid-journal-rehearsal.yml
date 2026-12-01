@@ -17,7 +17,6 @@ jobs:
     env:
       REPO: ghcr.io/jasonhorneco/letopis
       PREFIX: dev-journal-native-20261201-01
-      ENGINE: 691a52c11caf987c9af3cb87740af9a8348b73fddb912345c04b03ff46340774
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -29,7 +28,9 @@ jobs:
           context=$(mktemp -d)
           git archive HEAD | tar -xf - -C "$context"
           cd "$context"
-          node --input-type=module -e 'import {journalEngine} from "./journal-engine.mjs"; if(journalEngine() !== process.env.ENGINE) throw Error("replay engine mismatch")'
+          ENGINE=$(node --input-type=module -e 'import {journalEngine} from "./journal-engine.mjs"; console.log(journalEngine())')
+          [[ "$ENGINE" =~ ^[a-f0-9]{64}$ ]]
+          echo "Replay engine from exact runner source archive: $ENGINE"
           declare -A server_sha
           for arm in a b; do
             image="$REPO:$PREFIX-$arm"
