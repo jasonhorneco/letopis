@@ -1,15 +1,16 @@
-FROM node:22.20.0-alpine3.22 AS build
+FROM node:22.20.0-alpine3.22@sha256:aa83e8f13963f17f7f6bd497085112bf12ea6f20b4b826d9b33f2d99594325b6 AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
-RUN npm run typecheck && npm run build && npm prune --omit=dev
+ARG LETOPIS_BUILD
+RUN npm run typecheck && LETOPIS_BUILD="$LETOPIS_BUILD" npm run build && npm prune --omit=dev
 
-FROM node:22.20.0-alpine3.22
+FROM node:22.20.0-alpine3.22@sha256:aa83e8f13963f17f7f6bd497085112bf12ea6f20b4b826d9b33f2d99594325b6
 ARG LETOPIS_CHANNEL=
 LABEL org.opencontainers.image.title="Letopis" \
       org.opencontainers.image.description="Idle civilization simulation that lives on its own" \
-      org.opencontainers.image.source="https://github.com/leppermesiah/letopis" \
+      org.opencontainers.image.source="https://github.com/jasonhorneco/letopis" \
       net.unraid.docker.icon="https://raw.githubusercontent.com/leppermesiah/letopis/main/public/icon-512.png" \
       net.unraid.docker.webui="http://[IP]:[PORT:2222]/"
 WORKDIR /app
