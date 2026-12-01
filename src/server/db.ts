@@ -5,6 +5,15 @@ import type { DeadRecord } from './sim/sim';
 export class Store {
   db: DatabaseSync;
 
+  static readWorlds(file: string): { id: string; ended: number | null }[] {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      return db.prepare('SELECT id, ended FROM worlds').all() as { id: string; ended: number | null }[];
+    } finally {
+      db.close();
+    }
+  }
+
   constructor(file: string) {
     this.db = new DatabaseSync(file);
     this.db.exec(`
@@ -181,6 +190,24 @@ export class Store {
 
   endWorld(id: string, summary: string) {
     this.db.prepare('UPDATE worlds SET ended = ?, summary = ? WHERE id = ?').run(Date.now(), summary, id);
+  }
+
+  replaceWorld(previous: string, next: string, summary: string) {
+    this.db.exec('PRAGMA synchronous = FULL');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const active = this.db.prepare("SELECT id FROM worlds WHERE ended IS NULL AND id NOT GLOB '*-mars'").all();
+      if (active.length !== 1 || active[0].id !== previous) throw new Error('Active Earth changed during rollover');
+      this.endWorld(previous, summary);
+      this.endWorld(previous + '-mars', summary);
+      this.db.prepare('INSERT INTO worlds (id, started) VALUES (?, ?)').run(next, Date.now());
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      this.db.exec('PRAGMA synchronous = NORMAL');
+    }
   }
 
   worlds() {

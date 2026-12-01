@@ -17,6 +17,7 @@
     "url": "git+https://github.com/leppermesiah/letopis.git"
   },
   "dependencies": {
+    "@discoveryjs/json-ext": "1.1.0",
     "ws": "8.18.3"
   },
   "devDependencies": {

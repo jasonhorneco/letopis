@@ -1,11 +1,12 @@
 import http from 'node:http';
-import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createGzip, gunzipSync, gzipSync } from 'node:zlib';
+import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { createGzip, gzipSync } from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { Simulation, SimState } from './sim/sim';
+import { Simulation } from './sim/sim';
 import { Store } from './db';
+import { EARTH, MARS, copyWorldFile, loadPlanets, publishSuccessor, savePlanets, stageSuccessor, writeWorld } from './worldSave';
 import { Moving, View, movingOf, snapshotFor, tickFor, viewFor, worldInfoFor } from './views';
 import { minimap } from './minimap';
 import { Discovery, SnapshotMessage, TickMessage, WorldInfo, b64encode, formatYear } from '../shared/types';
@@ -23,12 +24,9 @@ const SAVE_EVERY_MS = 2 * 60 * 1000;
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(here, 'public');
 
-mkdirSync(path.join(DATA, 'archive'), { recursive: true });
 const SNAP_DIR = path.join(DATA, 'snapshots');
-mkdirSync(SNAP_DIR, { recursive: true });
-const STATE_FILE = path.join(DATA, 'world.json.gz');
-const MARS_FILE = path.join(DATA, 'mars.json.gz');
-const store = new Store(path.join(DATA, 'letopis.db'));
+const STATE_FILE = path.join(DATA, EARTH);
+const MARS_FILE = path.join(DATA, MARS);
 
 function log(...a: unknown[]) {
   console.log(new Date().toISOString(), ...a);
@@ -40,12 +38,12 @@ function snapshots(_kind: string): string[] {
 }
 
 /** once a day a copy of the world (a few MB, never the database); the last 7 days, 4 weeks and 12 months stay */
-function snapshotDay() {
+async function snapshotDay() {
   const day = new Date().toISOString().slice(0, 10);
   const file = path.join(SNAP_DIR, `${day}.json.gz`);
   if (existsSync(file) || !existsSync(STATE_FILE)) return;
-  copyFileSync(STATE_FILE, file);
-  if (existsSync(MARS_FILE)) copyFileSync(MARS_FILE, path.join(SNAP_DIR, `${day}-mars.json.gz`));
+  if (mars) await copyWorldFile(MARS_FILE, path.join(SNAP_DIR, day + '-mars.json.gz'));
+  await copyWorldFile(STATE_FILE, file);
   const all = snapshots('');
   const keep = new Set(all.slice(0, 7));
   const week = (f: string) => { const d = new Date(f.slice(0, 10)); return Math.floor((d.getTime() / 86400000 + 3) / 7); };
@@ -62,43 +60,21 @@ function snapshotDay() {
   log(`Снимка на света: ${day} (пазят се ${keep.size})`);
 }
 
-function loadOrCreate(): Simulation {
-  if (existsSync(STATE_FILE)) {
-    try {
-      const st = JSON.parse(gunzipSync(readFileSync(STATE_FILE)).toString('utf8')) as SimState;
-      const sim = new Simulation(st);
-      log(`Продължава свят ${st.worldId}, година ${Math.floor(sim.year)}, ${st.people.length} души`);
-      return sim;
-    } catch (e) {
-      log('Неуспешно зареждане, архивирам повредения файл', e);
-      renameSync(STATE_FILE, path.join(DATA, 'archive', `broken-${Date.now()}.json.gz`));
-      // the newest snapshot that still reads takes its place
-      for (const f of snapshots('')) {
-        try {
-          const st = JSON.parse(gunzipSync(readFileSync(path.join(SNAP_DIR, f))).toString('utf8')) as SimState;
-          const sim = new Simulation(st);
-          copyFileSync(path.join(SNAP_DIR, f), STATE_FILE);
-          const mf = path.join(SNAP_DIR, f.replace('.json.gz', '-mars.json.gz'));
-          if (existsSync(mf)) copyFileSync(mf, MARS_FILE);
-          log(`Светът ${st.worldId} е върнат от снимката ${f}, година ${Math.floor(sim.year)}`);
-          return sim;
-        } catch (e2) {
-          log(`Снимката ${f} също не става: ${(e2 as Error).message}`);
-        }
-      }
-      log('Няма здрава снимка, започвам нов свят');
-    }
-  }
-  const seed = process.env.LETOPIS_SEED ? Number(process.env.LETOPIS_SEED) : undefined;
-  const sim = new Simulation(null, seed);
-  log(`Нов свят ${sim.s.worldId}`);
-  return sim;
+async function boot() {
+  // Validate both planets and their Chronicle identity before Store runs its migrations.
+  const loaded = await loadPlanets(DATA);
+  mkdirSync(path.join(DATA, 'archive'), { recursive: true });
+  mkdirSync(SNAP_DIR, { recursive: true });
+  if (loaded.fresh) await writeWorld(STATE_FILE, loaded.earth.use().serialize());
+  const store = new Store(path.join(DATA, 'letopis.db'));
+  await loaded.finish?.(store);
+  store.startWorld(loaded.earth.s.worldId);
+  log(loaded.fresh ? 'Created world' : 'Resumed world', loaded.earth.s.worldId,
+    'tick', loaded.earth.s.tick, 'population', loaded.earth.s.people.length);
+  return { sim: loaded.earth, mars: loaded.mars, store };
 }
 
-let sim = loadOrCreate();
-store.startWorld(sim.s.worldId);
-/** the second world: there once the first ship has landed (same map size as the Earth) */
-let mars: Simulation | null = loadMars();
+let { sim, mars, store } = await boot();
 /** the world as each view sees it, made once and kept until the world grows */
 const infos = new Map<Simulation, Map<string, WorldInfo>>();
 function infoFor(sm: Simulation, v: View): WorldInfo {
@@ -109,36 +85,29 @@ function infoFor(sm: Simulation, v: View): WorldInfo {
   return info;
 }
 
-function loadMars(): Simulation | null {
-  if (!existsSync(MARS_FILE)) return null;
-  try {
-    const st = JSON.parse(gunzipSync(readFileSync(MARS_FILE)).toString('utf8')) as SimState;
-    if (!st.worldId.startsWith(sim.s.worldId)) return null;
-    const m = new Simulation(st);
-    sim.use();
-    log(`Марс: ${st.people.length} души`);
-    return m;
-  } catch (e) {
-    log('Марс не се зареди', e);
-    return null;
-  }
-}
-
 function bindLookup() {
   sim.lookupDead = (id) => store.getDead(sim.s.worldId, id);
   if (mars) { const m = mars; m.lookupDead = (id) => store.getDead(m.s.worldId, id); }
 }
 bindLookup();
 
-function save() {
-  const tmp = STATE_FILE + '.tmp';
-  writeFileSync(tmp, gzipSync(JSON.stringify(sim.use().serialize())));
-  renameSync(tmp, STATE_FILE);
-  if (mars) {
-    writeFileSync(MARS_FILE + '.tmp', gzipSync(JSON.stringify(mars.use().serialize())));
-    renameSync(MARS_FILE + '.tmp', MARS_FILE);
-    sim.use();
-  }
+// Simulation.serialize() returns live state. All mutations finish in order with the
+// streaming checkpoint. Read-only requests can run while gzip waits for I/O.
+let tail: Promise<void> = Promise.resolve();
+function exclusive<T>(operation: () => T | Promise<T>): Promise<T> {
+  const result = tail.then(operation);
+  tail = result.then(() => {}, () => {});
+  return result;
+}
+let dirty = false;
+async function save() {
+  if (!dirty) return;
+  const earth = sim.use().serialize();
+  const red = mars?.use().serialize() ?? null;
+  sim.use();
+  await savePlanets(DATA, earth, red, () => { if (red) store.startWorld(red.worldId); });
+  dirty = false;
+  log('Saved world', earth.worldId, 'tick', earth.tick);
 }
 
 function flush(sm: Simulation = sim) {
@@ -162,7 +131,6 @@ function carry() {
   for (const v of sim.outbox) {
     if (!mars) {
       mars = Simulation.newMars(sim);
-      store.startWorld(mars.s.worldId);
       bindLookup();
       log('Първият кораб кацна на Марс');
     }
@@ -184,7 +152,22 @@ let lastSave = Date.now();
 let pendingEvents: TickMessage['events'] = [];
 let marsPending: TickMessage['events'] = [];
 
-function tick() {
+let timer: ReturnType<typeof setTimeout> | undefined;
+let stopping = false;
+
+function fatal(error: unknown): never {
+  console.error('Letopis stopped:', error);
+  process.exit(1);
+}
+
+function schedule(operation: () => Promise<void>, delay: number) {
+  if (!stopping) timer = setTimeout(() => { void exclusive(operation).catch(fatal); }, delay);
+}
+
+async function tick() {
+  if (stopping) return;
+  dirty = true;
+  const hadMars = !!mars;
   const started = Date.now();
   try {
     sim.use().step();
@@ -217,18 +200,21 @@ function tick() {
     broadcast(sim.use(), clients, pendingEvents);
     pendingEvents = [];
     if (mars) { broadcast(mars.use(), marsClients, marsPending); marsPending = []; sim.use(); }
-    if (sim.extinct) return restartWorld();
-    if (Date.now() - lastSave > SAVE_EVERY_MS) {
-      save();
-      lastSave = Date.now();
-      snapshotDay();
-    }
     cleanDb();
-  } catch (e) {
-    log('Грешка в симулацията', e);
+  } catch (error) {
+    fatal(error);
   }
-  const wait = Math.max(5, sim.tickMs(SPEED) - (Date.now() - started));
-  setTimeout(tick, wait);
+  if (allExtinct()) {
+    await save();
+    schedule(restartWorld, 60_000);
+    return;
+  }
+  if ((!hadMars && mars) || Date.now() - lastSave > SAVE_EVERY_MS) {
+    await save();
+    lastSave = Date.now();
+    await snapshotDay();
+  }
+  schedule(tick, Math.max(5, sim.tickMs(SPEED) - (Date.now() - started)));
 }
 
 // the database: the dead of old worlds and the plain dead of long ago go, a few thousand rows a tick
@@ -248,11 +234,17 @@ function cleanDb() {
   if (Date.now() - lastCompact > 24 * 3600 * 1000) { lastCompact = Date.now(); store.compact(); }
 }
 
-function restartWorld() {
+function allExtinct() {
+  return sim.extinct && (!mars || mars.extinct);
+}
+
+async function restartWorld() {
+  if (stopping) return;
+  await save();
   const old = sim.s.worldId;
   const summary = `Угасна в ${Math.floor(sim.year)} г. след ${sim.s.totalBorn} родени.`;
   store.addEvents(old, [{
-    id: sim.s.nextEventId++, tick: sim.s.tick, year: sim.year, kind: 'end', importance: 3,
+    id: sim.s.nextEventId, tick: sim.s.tick, year: sim.year, kind: 'end', importance: 3,
     text: 'Последният човек на този свят си отиде. Летописът се затваря. Скоро ще започне нов свят.',
     kids: 'Хората на този свят изчезнаха. Но скоро ще започне нов свят!',
     en: { text: 'The last person of this world has passed away. The chronicle closes. A new world will begin soon.',
@@ -260,24 +252,22 @@ function restartWorld() {
     de: { text: 'Der letzte Mensch dieser Welt ist gestorben. Die Chronik schließt sich. Bald beginnt eine neue Welt.',
       kids: 'Die Menschen dieser Welt sind verschwunden. Aber bald beginnt eine neue Welt!' },
   }]);
-  store.endWorld(old, summary);
-  save();
-  renameSync(STATE_FILE, path.join(DATA, 'archive', `${old}.json.gz`));
-  if (existsSync(MARS_FILE)) renameSync(MARS_FILE, path.join(DATA, 'archive', `${old}-mars.json.gz`));
+  const next = new Simulation(null);
+  await stageSuccessor(DATA, old, next.use().serialize());
+  store.replaceWorld(old, next.s.worldId, summary);
+  await publishSuccessor(DATA, old);
+  sim = next;
   mars = null;
+  dirty = false;
+  lastSave = Date.now();
+  bindLookup();
   infos.clear();
-  log(`Светът ${old} угасна. Започвам нов след 1 минута.`);
-  setTimeout(() => {
-    sim = new Simulation(null);
-    bindLookup();
-    store.startWorld(sim.s.worldId);
-    infos.clear();
-    flush();
-    sim.events = [];
-    save();
-    for (const ws of clients.keys()) ws.send(JSON.stringify({ t: 'newworld' }));
-    tick();
-  }, 60_000);
+  flush();
+  sim.events = [];
+  for (const ws of [...clients.keys(), ...marsClients.keys()]) {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'newworld' }));
+  }
+  schedule(tick, 0);
 }
 
 // ---------- web ----------
@@ -322,6 +312,13 @@ function snapshot(sm: Simulation, v: View): SnapshotMessage {
 }
 
 const server = http.createServer((req, res) => {
+  void exclusive(() => {
+    if (stopping) return json(res, { error: 'Unavailable' }, 503);
+    return handleRequest(req, res);
+  }).catch(fatal);
+});
+
+function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
   const url = new URL(req.url ?? '/', 'http://x');
   // /mars/...: the same pages and questions, about the second world
   const onMars = url.pathname === '/mars' || url.pathname.startsWith('/mars/');
@@ -386,6 +383,7 @@ const server = http.createServer((req, res) => {
     if (p === '/api/secrets') return json(res, { found: sim2.secretFinds() });
     if (p.startsWith('/api/secret/') && req.method === 'POST') {
       const r = sim2.findSecret(Number(p.split('/').pop()));
+      if (r) dirty = true;
       return r ? json(res, r) : json(res, { error: 'няма такава тайна' }, 404);
     }
     if (p.startsWith('/api/tree/')) {
@@ -432,7 +430,7 @@ const server = http.createServer((req, res) => {
     log('HTTP грешка', e);
     json(res, { error: 'вътрешна грешка' }, 500);
   }
-});
+}
 
 // every tick carries all the people: compressed it is about a fifth of the size
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: { threshold: 4096, zlibDeflateOptions: { level: 3 } } });
@@ -478,22 +476,25 @@ function broadcast(sim: Simulation, clients: Map<WebSocket, string | null>, pend
 }
 
 function shutdown() {
-  log('Спирам, записвам света...');
-  try {
+  if (stopping) return;
+  stopping = true;
+  clearTimeout(timer);
+  server.close();
+  log('Stopping Letopis; waiting for the checkpoint');
+  void exclusive(async () => {
     flush();
-    save();
-  } catch (e) {
-    log('Грешка при запис', e);
-  }
-  process.exit(0);
+    if (mars) flush(mars);
+    await save();
+    store.db.close();
+  }).then(() => process.exit(0), fatal);
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
-server.listen(PORT, () => {
-  log(`Летопис слуша на порт ${PORT}, данни в ${DATA}, скорост x${SPEED}`);
+server.listen(PORT, process.env.LETOPIS_HOST, () => {
+  log('Letopis listening', (server.address() as { port: number }).port);
   flush();
   sim.events = [];
-  save();
-  tick();
+  const extinct = allExtinct();
+  schedule(extinct ? restartWorld : tick, extinct ? 60_000 : 0);
 });
