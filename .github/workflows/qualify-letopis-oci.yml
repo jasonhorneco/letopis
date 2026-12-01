@@ -1,0 +1,72 @@
+name: Qualify Letopis OCI candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'jasonhorneco/letopis' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and package one exact OCI candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version="$(jq -er '.version' package.json)"
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --build-arg "LETOPIS_BUILD=$GITHUB_SHA" --label "org.opencontainers.image.revision=$GITHUB_SHA" --output "type=oci,dest=$RUNNER_TEMP/build.tar,oci-mediatypes=true" .
+          python3 .github/scripts/oci_candidate.py package "$RUNNER_TEMP/build.tar" \
+            "$RUNNER_TEMP/qualified" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$version" "$GITHUB_RUN_ID"
+      - name: Install signed Ubuntu registry transport
+        run: sudo apt-get update -q && sudo apt-get install -y skopeo
+      - name: Import and smoke-test the retained archive
+        run: |
+          set -euo pipefail
+          helper="$PWD/.github/scripts/oci_candidate.py"
+          cd "$RUNNER_TEMP/qualified"
+          digest="$(jq -er '.config' receipt.json)"
+          python3 "$helper" restore candidate.tar receipt.json "$RUNNER_TEMP/smoke-layout"
+          # Convert only the runtime test copy for Docker's legacy image store.
+          skopeo copy "oci:$RUNNER_TEMP/smoke-layout:candidate" \
+            "docker-archive:$RUNNER_TEMP/smoke.tar:oci-qualification"
+          docker image load --input "$RUNNER_TEMP/smoke.tar"
+          docker image inspect "$digest" | jq -e --slurpfile receipt receipt.json \
+            'length == 1 and .[0].Id == $receipt[0].config and .[0].Os == "linux" and
+             .[0].Architecture == "amd64" and .[0].RootFS.Layers == $receipt[0].diff_ids' >/dev/null
+          name="oci-qualification-$GITHUB_RUN_ID"
+          trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$name" --network none --env LETOPIS_INIT_NEW=1 --env LETOPIS_SEED=19 "$digest"
+          ready=false
+          for attempt in $(seq 1 30); do
+            if docker exec "$name" wget -qO- http://127.0.0.1:2222/api/health | jq -e '.ok == true' >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec "$name" wget -qO /dev/null http://127.0.0.1:2222/
+          docker stop -t 60 "$name"
+          test "$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$name")" = '0 false'
+          test "sha256:$(sha256sum candidate.tar | cut -d' ' -f1)" = "$(jq -er '.archive' receipt.json)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: letopis-qualified-oci
+          path: |
+            ${{ runner.temp }}/qualified/candidate.tar
+            ${{ runner.temp }}/qualified/receipt.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
