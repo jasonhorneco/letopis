@@ -3,6 +3,7 @@ import { Atlas, WorldRenderer, iso, TW, TH } from './render';
 import { Soundscape } from './sound';
 import { Music } from './music';
 import { createSpectator } from './spectator';
+import { RECAP_LIMIT, recapHighlights, type RecapResponse } from '../shared/recap';
 
 /** quiet music of the age (set up with the sound panel further down) */
 const music = new Music();
@@ -53,8 +54,8 @@ const earthRoot = BASE ? new URL('../', pageRoot) : pageRoot;
 let viewMap = BASE ? 'all' : store<string>('letopis.view', 'all');
 /** questions about places on the map carry the view, so the server answers in its coordinates */
 const viewed = (path: string) => (/^\/api\/(world|snapshot|band\/)/.test(path) && viewMap !== 'all' ? `${path}${path.includes('?') ? '&' : '?'}map=${viewMap}` : path);
-async function api<T>(path: string): Promise<T> {
-  const r = await fetch(new URL(viewed(path).slice(1), pageRoot));
+async function api<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const r = await fetch(new URL(viewed(path).slice(1), pageRoot), { signal });
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json() as Promise<T>;
 }
@@ -372,14 +373,14 @@ function linkedText(e: ChronicleEntry): string {
   return (out + esc(text.slice(at))).replace(/★/g, '<span class="fame-star">★</span>');
 }
 
-function eventHtml(e: ChronicleEntry): string {
+function eventHtml(e: ChronicleEntry, body = linkedText(e)): string {
   const icon: Record<string, string> = {
     famous: '🌟', discovery: '💡', rediscovery: '🔁', settle: '🏘️', colony: '🏘️', split: '🚶', death: '🕯️', twins: '👶', hunt: '🦣',
     winter: '❄️', secret: '✨', culture: '🧭', drought: '☀️', extinct: '🌑', lost: '📜', meet: '🤝', learn: '📚', era: '⭐', milestone: '👥', genesis: '🌅', merge: '🔗', marriage: '💞', end: '🌑', kingdom: '👑', spring: '🌸', flood: '🌊', epidemic: '🦠', murrain: '🐄', ship: '🚀', sail: '⛵', newland: '🗺️', storm: '🌪️', locusts: '🦗', harvest: '🌾', feast: '🎉', wedding: '💍',
   };
   return `<li class="ev imp${e.importance}">
     <span class="ev-icon">${icon[e.kind] ?? '•'}</span>
-    <div><div class="ev-year">${fmtYear(e.year)}</div><div class="ev-text">${linkedText(e)}</div></div></li>`;
+    <div><div class="ev-year">${fmtYear(e.year)}</div><div class="ev-text">${body}</div></div></li>`;
 }
 
 function addEvent(e: ChronicleEntry, live: boolean) {
@@ -427,7 +428,7 @@ function renderSide() {
   const body = $('#sideBody');
   if (activeTab === 'chronicle') {
     body.innerHTML = `<label class="chk"><input type="checkbox" id="onlyBig" ${onlyBig ? 'checked' : ''}> ${T('Само важните събития', 'Only important events', 'Nur wichtige Ereignisse')}</label>
-      <ul id="chronicleList" class="events">${feed.filter(feedFilter).map(eventHtml).join('')}</ul>
+      <ul id="chronicleList" class="events">${feed.filter(feedFilter).map((event) => eventHtml(event)).join('')}</ul>
       <button id="more" class="btn ghost">${T('По-стари записи', 'Older entries', 'Ältere Einträge')}</button>`;
     $('#onlyBig').onchange = (e) => { onlyBig = (e.target as HTMLInputElement).checked; save('letopis.onlyBig', onlyBig); renderSide(); };
     $('#more').onclick = loadOlder;
@@ -982,18 +983,31 @@ function keepInSight(x: number, y: number) {
 // ---------- while you were away ----------
 
 async function whileAway(seen: number) {
-  const lastVisit = store<number>('letopis.lastVisit', 0);
-  save('letopis.lastVisit', Date.now());
-  if (!seen) return;
-  const res = await api<{ total: number; big: number; events: ChronicleEntry[] }>(`/api/since?after=${seen}`);
-  if (res.total < 5) return;
-  const hours = lastVisit ? Math.round((Date.now() - lastVisit) / 3600000) : 0;
-  const top = res.events.filter((e) => e.importance >= 3).slice(-12);
-  const rest = res.events.filter((e) => e.importance === 2).slice(-8);
-  openCard(`<h2>${T('Докато те нямаше', 'While you were away', 'Während du weg warst')}${hours ? ` (${hours} ${T('ч.', 'h', 'Std.')})` : ''}</h2>
-    <p class="muted">${T(`Записани са ${num(res.total)} нови събития, ${res.big} от тях важни.`, `${num(res.total)} new events were written, ${res.big} of them important.`, `${num(res.total)} neue Ereignisse wurden aufgeschrieben, ${res.big} davon wichtig.`)}</p>
-    ${top.length ? `<h3>${T('Най-важното', 'The highlights', 'Das Wichtigste')}</h3><ul class="events">${top.map(eventHtml).join('')}</ul>` : ''}
-    ${rest.length ? `<h3>${T('Още', 'More', 'Weiteres')}</h3><ul class="events">${rest.map(eventHtml).join('')}</ul>` : ''}`);
+  if (!Number.isSafeInteger(seen) || seen < 1) return;
+  const world = worldId;
+  const query = new URLSearchParams({ after: String(seen), recap: '1', world });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  const result = await api<RecapResponse>(`/api/since?${query}`, controller.signal)
+    .catch(() => null).finally(() => clearTimeout(timeout));
+  if (result?.world !== world || worldId !== world || !result.events?.length || !$('#card').hidden) return;
+
+  const outcomes = recapHighlights(result.events, seen).map((event) => {
+    const band = event.bandId !== undefined && Number.isSafeInteger(event.bandId) && event.bandId > 0
+      ? bands.find((b) => b.id === event.bandId && Number.isFinite(b.x) && Number.isFinite(b.y)) : null;
+    const jump = band
+      ? ` <button type="button" class="btn" data-band="${band.id}">${T('На картата', 'Show on map', 'Auf der Karte zeigen')}</button>` : '';
+    return eventHtml(event, esc(evText(event)) + jump);
+  });
+  const empty = result.truncated
+    ? T('Нищо значимо в проверените записи.', 'Nothing major in the entries checked.', 'In den geprüften Einträgen steht nichts Bedeutendes.')
+    : T('Няма значими събития за обобщението.', 'Nothing major to recap.', 'Nichts Bedeutendes für den Rückblick.');
+  const truncated = T(`Проверени са само последните ${RECAP_LIMIT} нови записа. По-старите са в летописа.`,
+    `Only the ${RECAP_LIMIT} newest unseen entries were checked. Older entries are in the Chronicle.`,
+    `Nur die ${RECAP_LIMIT} neuesten ungelesenen Einträge wurden geprüft. Ältere stehen in der Chronik.`);
+  openCard(`<h2>${T('Докато те нямаше', 'While you were away', 'Während du weg warst')}</h2>
+    ${outcomes.length ? `<ul class="events">${outcomes.join('')}</ul>` : `<p class="muted">${empty}</p>`}
+    ${result.truncated ? `<p class="muted">${truncated}</p>` : ''}`);
 }
 
 // ---------- tour mode: the camera wanders by itself ----------
@@ -1333,6 +1347,7 @@ function frameStep(t: { deltaMS: number; deltaTime: number }) {
 const info = await early.world;
 worldId = info.worldId;
 const seenBefore = store<number>(`letopis.seen.${worldId}`, 0);
+lastEventId = Number.isSafeInteger(seenBefore) && seenBefore > 0 ? seenBefore : 0;
 r.setWorld(info);
 api<{ found: SecretFind[] }>('/api/secrets').then((s) => r.setSecrets(s.found.map((f) => f.k))).catch(() => r.setSecrets([]));
 const snap = await early.snap;
@@ -1359,4 +1374,4 @@ if (focus) {
 void TW; void TH;
 $('#loading').remove();
 connect();
-whileAway(seenBefore);
+void whileAway(seenBefore);

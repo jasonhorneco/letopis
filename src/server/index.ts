@@ -344,6 +344,11 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
     if (p === '/api/chronicle') return json(res, store.chronicle(world, { before: q('before'), after: q('after'), min: q('min'), limit: q('limit'), fromYear: q('fromYear') }));
     if (p === '/api/since') {
       const after = q('after') ?? 0;
+      if (url.searchParams.get('recap') === '1') {
+        if (url.searchParams.get('world') !== world) return json(res, { error: 'world changed' }, 409);
+        if (!Number.isSafeInteger(after) || after < 1) return json(res, { error: 'invalid recap cursor' }, 400);
+        return json(res, store.recapSince(world, after));
+      }
       return json(res, { ...store.countSince(world, after), events: store.chronicle(world, { after, min: 2, limit: 200 }) });
     }
     // for the Android app: the big events since the last look, ready to show as notifications

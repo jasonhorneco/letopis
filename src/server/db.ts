@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { ChronicleEntry, GoneBand } from '../shared/types';
+import { RECAP_LIMIT, type RecapResponse } from '../shared/recap';
 import type { DeadRecord } from './sim/sim';
 
 export class Store {
@@ -169,6 +170,16 @@ export class Store {
       rows = this.db.prepare('SELECT * FROM chronicle WHERE world = ? AND importance >= ? AND id < ? AND year >= ? ORDER BY id DESC LIMIT ?')
         .all(world, min, opts.before ?? 2 ** 31, opts.fromYear ?? -1e9, limit) as Record<string, unknown>[];
     }
+    return this.chronicleEntries(rows);
+  }
+
+  recapSince(world: string, after: number): RecapResponse {
+    const rows = this.db.prepare('SELECT * FROM chronicle WHERE world = ? AND id > ? ORDER BY id DESC LIMIT ?')
+      .all(world, after, RECAP_LIMIT + 1) as Record<string, unknown>[];
+    return { world, events: this.chronicleEntries(rows.slice(0, RECAP_LIMIT)), truncated: rows.length > RECAP_LIMIT };
+  }
+
+  private chronicleEntries(rows: Record<string, unknown>[]): ChronicleEntry[] {
     return rows.map((r) => ({
       id: r.id as number, tick: r.tick as number, year: r.year as number, kind: r.kind as string,
       importance: r.importance as number, text: r.text as string, kids: (r.kids as string) ?? undefined,
