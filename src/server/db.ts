@@ -56,9 +56,9 @@ export class Store {
   }
 
     /** first discoveries as the chronicle wrote them (for worlds older than the discoveries list) */
-  discoveryRows(world: string): { text: string; year: number; person: number | null }[] {
-    return this.db.prepare("SELECT text, year, person FROM chronicle WHERE world = ? AND kind = 'discovery' ORDER BY id")
-      .all(world) as { text: string; year: number; person: number | null }[];
+  discoveryRows(world: string): { id: number; importance: number; text: string; year: number; person: number | null }[] {
+    return this.db.prepare("SELECT id, importance, text, year, person FROM chronicle WHERE world = ? AND kind = 'discovery' ORDER BY id")
+      .all(world) as { id: number; importance: number; text: string; year: number; person: number | null }[];
   }
 
   addGoneBands(world: string, gone: GoneBand[]) {

@@ -106,9 +106,9 @@ try {
     console.log('PASS ' + name + ' empty-only init, streaming UTF-8/stock decode, invalid and foreign states, half-published pair replay and rollover replay');
   }
 
-  const owner = join(temp, 'owner.mjs');
+  const owner = join(temp, 'owner.js');
   const lifeline = join(temp, 'fixture-stop.mjs');
-  await build({ ...options, entryPoints: ['src/server/index.ts'], outfile: owner, external: ['ws'] });
+  await build({ ...options, entryPoints: { owner: 'src/server/index.ts', mapReader: 'src/server/mapReader.ts' }, outdir: temp, external: ['ws'] });
   await writeFile(lifeline, "process.on('message', message => { if (message === 'graceful-test-stop') process.emit('SIGTERM'); });\n");
   const world = await mkdtemp(join(temp, 'owner-data-'));
   const env = { ...process.env, LETOPIS_DATA: world, LETOPIS_SPEED: '0.01', LETOPIS_PORT: '0', LETOPIS_HOST: '127.0.0.1',

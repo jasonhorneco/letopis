@@ -1,28 +1,27 @@
 import http from 'node:http';
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { createGzip, gzipSync } from 'node:zlib';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { WebSocketServer, WebSocket } from 'ws';
+import { Worker } from 'node:worker_threads';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { json } from './mapHttp';
+import { planetFrame, type PublishedFrame, type SecretUpdate } from './mapFrame';
+import { readStats } from './stats-query.js';
 import { Simulation } from './sim/sim';
 import { Store } from './db';
 import { EARTH, MARS, copyWorldFile, loadPlanets, publishSuccessor, savePlanets, stageSuccessor, writeWorld } from './worldSave';
-import { Moving, View, movingOf, snapshotFor, tickFor, viewFor, worldInfoFor } from './views';
+import { View, localPerson, viewFor, worldInfoFor } from './views';
 import { minimap } from './minimap';
-import { Discovery, SnapshotMessage, TickMessage, WorldInfo, b64encode, formatYear } from '../shared/types';
-import { TECHS } from './sim/tech';
+import { TickMessage, WorldInfo, formatYear } from '../shared/types';
+import { DiscoveryCache } from './discoveryCache';
 import { BIO_BG } from '../shared/bio/bg';
 import { BIO_EN } from '../shared/bio/en';
 import { BIO_DE } from '../shared/bio/de';
 
 const PORT = Number(process.env.LETOPIS_PORT ?? 2222);
 const DATA = path.resolve(process.env.LETOPIS_DATA ?? '/data');
-// set by the image build: 'dev' for the test image, empty for the real one
-const CHANNEL = (process.env.LETOPIS_CHANNEL ?? '').trim();
 const SPEED = Math.max(0.01, Number(process.env.LETOPIS_SPEED ?? 1)); // only for testing: 100 = 100x faster
 const SAVE_EVERY_MS = 2 * 60 * 1000;
-const here = path.dirname(fileURLToPath(import.meta.url));
-const PUBLIC = path.join(here, 'public');
 
 const SNAP_DIR = path.join(DATA, 'snapshots');
 const STATE_FILE = path.join(DATA, EARTH);
@@ -75,6 +74,7 @@ async function boot() {
 }
 
 let { sim, mars, store } = await boot();
+const discoveries = new DiscoveryCache(world => store.discoveryRows(world));
 /** the world as each view sees it, made once and kept until the world grows */
 const infos = new Map<Simulation, Map<string, WorldInfo>>();
 function infoFor(sm: Simulation, v: View): WorldInfo {
@@ -112,13 +112,28 @@ async function save() {
 
 function flush(sm: Simulation = sim) {
   store.addEvents(sm.s.worldId, sm.events);
+  discoveries.written(sm.s, sm.events);
   store.addDead(sm.s.worldId, sm.deadQueue);
   sm.deadQueue = [];
   store.addGoneBands(sm.s.worldId, sm.goneQueue);
   sm.goneQueue = [];
 }
 
+const defaultStats = new WeakMap<Simulation, Record<500 | 1000, ReturnType<typeof readStats>>>();
+function panelStats(sm: Simulation) {
+  let windows = defaultStats.get(sm);
+  if (!windows) {
+    windows = {
+      500: readStats(store.db, sm.s.worldId, undefined, undefined, 500),
+      1000: readStats(store.db, sm.s.worldId, undefined, undefined, 1000),
+    };
+    defaultStats.set(sm, windows);
+  }
+  return windows;
+}
+
 function addStat(sm: Simulation) {
+  defaultStats.delete(sm);
   store.addStat(sm.s.worldId, {
     tick: sm.s.tick, year: Math.floor(sm.year), population: sm.s.people.length, bands: sm.s.bands.length,
     era: sm.s.era, techs: sm.s.discovered.length, villages: sm.s.bands.filter((b) => b.settled).length,
@@ -166,20 +181,14 @@ function schedule(operation: () => Promise<void>, delay: number) {
 
 async function tick() {
   if (stopping) return;
-  dirty = true;
-  const hadMars = !!mars;
   const started = Date.now();
+  const hadMars = !!mars;
+  dirty = true;
   try {
     sim.use().step();
     if (mars) mars.use().step();
     carry();
-    // a ship opened a new map: every viewer loads the world again
-    if (sim.grew) {
-      infos.delete(sim);
-      const msg = JSON.stringify({ t: 'grew', ...sim.grew });
-      for (const ws of clients.keys()) if (ws.readyState === WebSocket.OPEN) ws.send(msg);
-      sim.grew = null;
-    }
+    if (sim.grew) infos.delete(sim);
     pendingEvents = sim.events;
     flush();
     sim.events = [];
@@ -190,19 +199,24 @@ async function tick() {
     }
     // a short chronicle: the last 100 years, plus the great discoveries and moments for ever
     if (sim.s.tick % 12 === 6) {
-      store.prune(sim.s.worldId, Math.floor(sim.year) - CHRONICLE_YEARS);
-      if (mars) store.prune(mars.s.worldId, Math.floor(mars.year) - CHRONICLE_YEARS);
+      for (const planet of mars ? [sim, mars] : [sim]) {
+        const cutoff = Math.floor(planet.year) - CHRONICLE_YEARS;
+        store.prune(planet.s.worldId, cutoff);
+        discoveries.pruned(planet.s, cutoff);
+      }
     }
     if (sim.s.tick % 12 === 0) {
       addStat(sim);
       if (mars) addStat(mars);
     }
-    broadcast(sim.use(), clients, pendingEvents);
-    pendingEvents = [];
-    if (mars) { broadcast(mars.use(), marsClients, marsPending); marsPending = []; sim.use(); }
     cleanDb();
-  } catch (error) {
-    fatal(error);
+    await publishFrame();
+    pendingEvents = [];
+    marsPending = [];
+    sim.grew = null;
+  } catch (e) {
+    // An in-place step cannot roll back. Keep the last durable checkpoint intact.
+    fatal(e);
   }
   if (allExtinct()) {
     await save();
@@ -264,61 +278,19 @@ async function restartWorld() {
   infos.clear();
   flush();
   sim.events = [];
-  for (const ws of [...clients.keys(), ...marsClients.keys()]) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'newworld' }));
-  }
+  await publishFrame();
   schedule(tick, 0);
 }
 
 // ---------- web ----------
 
-const MIME: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.png': 'image/png', '.webp': 'image/webp', '.ogg': 'audio/ogg', '.svg': 'image/svg+xml', '.json': 'application/json', '.map': 'application/json', '.ico': 'image/x-icon',
-  '.webmanifest': 'application/manifest+json',
-};
-
-function json(res: http.ServerResponse, data: unknown, status = 200) {
-  const body = JSON.stringify(data);
-  // the world and the people are big: packed they are about ten times smaller over a slow line
-  const zip = body.length > 16384 && /\bgzip\b/.test(String(res.req?.headers['accept-encoding'] ?? ''));
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...(zip ? { 'content-encoding': 'gzip', vary: 'accept-encoding' } : {}) });
-  res.end(zip ? gzipSync(body, { level: 4 }) : body);
-}
-
-/** every first discovery: what, who and when; old worlds are read back from the chronicle text */
-function discoveries(sim: Simulation): Discovery[] {
-  const out: Discovery[] = [];
-  const firsts = sim.s.firsts ?? [];
-  const rows = firsts.length < TECHS.length ? store.discoveryRows(sim.s.worldId) : [];
-  for (const tech of TECHS) {
-    const f = firsts.find((x) => x.tech === tech.id);
-    if (f) { out.push({ tech: tech.id, name: tech.name, pid: f.pid, who: f.name, band: f.band, year: f.year }); continue; }
-    const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp('^' + esc(tech.text).replace(esc('{name}'), '(.+?)').replace(esc('{band}'), '(.+?)').replace(esc('{Band}'), '(.+?)') + '$');
-    for (const r of rows) {
-      const m = r.text.match(re);
-      if (!m) continue;
-      const nameFirst = tech.text.indexOf('{name}') < tech.text.search(/\{[Bb]and\}/) || !/\{[Bb]and\}/.test(tech.text);
-      out.push({ tech: tech.id, name: tech.name, pid: r.person, who: nameFirst ? m[1] : m[2] ?? m[1], band: nameFirst ? m[2] ?? '' : m[1], year: r.year });
-      break;
-    }
-  }
-  return out.sort((a, b) => a.year - b.year);
-}
-
-function snapshot(sm: Simulation, v: View): SnapshotMessage {
-  return snapshotFor(sm.use(), v, sm.timeInfo(SPEED));
-}
-
+// HTTP requests that need the authoritative model must wait for a complete
+// operation, including a two-planet checkpoint or a world replacement.
 const server = http.createServer((req, res) => {
-  void exclusive(() => {
-    if (stopping) return json(res, { error: 'Unavailable' }, 503);
-    return handleRequest(req, res);
-  }).catch(fatal);
+  void exclusive(() => handleOwnerRequest(req, res)).catch(fatal);
 });
 
-function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
+async function handleOwnerRequest(req: http.IncomingMessage, res: http.ServerResponse) {
   const url = new URL(req.url ?? '/', 'http://x');
   // /mars/...: the same pages and questions, about the second world
   const onMars = url.pathname === '/mars' || url.pathname.startsWith('/mars/');
@@ -329,10 +301,8 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
   const world = sm.s.worldId;
   const sim2 = sm;
   try {
-    if (p === '/api/planets') return json(res, { mars: !!mars, marsPeople: mars?.s.people.length ?? 0 });
     if (onMars && !mars && p.startsWith('/api/')) return json(res, { error: 'Марс още е пуст' }, 404);
-    if (p === '/api/health') return json(res, { ok: true, world, year: Math.floor(sim2.year), population: sim2.s.people.length });
-    if (p === '/api/world') return json(res, infoFor(sm, view));
+    if (req.headers['x-letopis-world'] !== world) return json(res, { error: 'world changed' }, 409);
     if (p === '/api/minimap') {
       const [gx, gy] = (url.searchParams.get('map') ?? '').split(',').map(Number);
       const img = Number.isFinite(gx) && Number.isFinite(gy) ? minimap(sm, gx, gy) : null;
@@ -340,7 +310,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
       res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=300' });
       return res.end(img);
     }
-    if (p === '/api/snapshot') return json(res, snapshot(sim2, view));
+
     if (p === '/api/chronicle') return json(res, store.chronicle(world, { before: q('before'), after: q('after'), min: q('min'), limit: q('limit'), fromYear: q('fromYear') }));
     if (p === '/api/since') {
       const after = q('after') ?? 0;
@@ -378,24 +348,21 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
       const bio = (lang === 'de' ? BIO_DE : lang === 'en' ? BIO_EN : BIO_BG)[url.searchParams.get('name') ?? ''];
       return bio ? json(res, { text: bio[0], facts: bio.slice(1) }) : json(res, { error: 'няма' }, 404);
     }
-    if (p === '/api/stats') {
-      // a window of years (the page shows a thousand at a time), and where the numbers start and end
-      const span = store.statsSpan(world);
-      const from = q('from') ?? (q('span') !== undefined ? span.last - q('span')! : undefined);
-      return json(res, { ...span, rows: store.stats(world, 400, from, q('to')) });
-    }
+    if (p === '/api/stats') return json(res, readStats(store.db, world, q('from'), q('to'), q('span')));
     if (p === '/api/worlds') return json(res, store.worlds());
     if (p === '/api/secrets') return json(res, { found: sim2.secretFinds() });
     if (p.startsWith('/api/secret/') && req.method === 'POST') {
-      const r = sim2.findSecret(Number(p.split('/').pop()));
-      if (r) dirty = true;
+      const r = stopping ? null : sm.findSecret(Number(p.split('/').pop()));
+      if (r?.first) {
+        dirty = true;
+        if (!readerFailed) await sendToReader({ secretUpdate: { red: onMars, world, found: sm.secretFinds() } });
+      }
       return r ? json(res, r) : json(res, { error: 'няма такава тайна' }, 404);
     }
     if (p.startsWith('/api/tree/')) {
       const t = sim2.familyTree(Number(p.split('/').pop()));
       return t ? json(res, t) : json(res, { error: 'няма такъв човек' }, 404);
     }
-    if (p === '/api/discoveries') return json(res, discoveries(sim2));
     if (p.startsWith('/api/band/')) {
       const id = Number(p.split('/').pop());
       const live = sim2.bandViews().find((b) => b.id === id);
@@ -410,96 +377,86 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse) {
     }
     if (p.startsWith('/api/person/')) {
       const d = sim2.personDetail(Number(p.split('/').pop()));
+      if (d && url.searchParams.get('position') === '1') d.position = localPerson(sm.personRow(d.id), view);
       return d ? json(res, d) : json(res, { error: 'няма такъв човек' }, 404);
     }
-    // static files
-    let file = path.normalize(path.join(PUBLIC, p === '/' ? 'index.html' : p));
-    if (!file.startsWith(PUBLIC) || !existsSync(file) || statSync(file).isDirectory()) file = path.join(PUBLIC, 'index.html');
-    const fresh = file.endsWith('index.html') || file.endsWith('version.json');
-    // text (the game script, the atlas list) goes compressed: a few times smaller over a slow line
-    const ext = path.extname(file);
-    const zip = ['.js', '.css', '.json', '.html', '.svg', '.map', '.webmanifest'].includes(ext) && /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
-    res.writeHead(200, {
-      'content-type': MIME[ext] ?? 'application/octet-stream',
-      // the page and its version must always be fresh; the rest carries ?v=<build>
-      'cache-control': fresh ? 'no-cache' : 'public, max-age=86400',
-      ...(zip ? { 'content-encoding': 'gzip', vary: 'accept-encoding' } : {}),
-    });
-    if (CHANNEL && file.endsWith('index.html')) {
-      // the test server says so in the browser tab: "Летопис - Dev"
-      const page = readFileSync(file, 'utf8').replace('<title>Летопис</title>', `<title>Летопис - ${CHANNEL[0].toUpperCase()}${CHANNEL.slice(1)}</title>`);
-      res.end(zip ? gzipSync(page) : page);
-    } else if (zip) createReadStream(file).pipe(createGzip({ level: 6 })).pipe(res);
-    else createReadStream(file).pipe(res);
+    return json(res, { error: 'not found' }, 404);
   } catch (e) {
     log('HTTP грешка', e);
     json(res, { error: 'вътрешна грешка' }, 500);
   }
 }
 
-// every tick carries all the people: compressed it is about a fifth of the size
-const wss = new WebSocketServer({ noServer: true, perMessageDeflate: { threshold: 4096, zlibDeflateOptions: { level: 3 } } });
-/** every viewer and the map it looks at (`?map=gx,gy`, or the whole world) */
-const clients = new Map<WebSocket, string | null>();
-const marsClients = new Map<WebSocket, string | null>();
-server.on('upgrade', (req, socket, head) => {
-  const u = new URL(req.url ?? '/', 'http://x'), p = u.pathname, map = u.searchParams.get('map');
-  if (p !== '/ws' && p !== '/mars/ws') { socket.destroy(); return; }
-  const onMars = p === '/mars/ws' && !!mars;
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    const set = onMars ? marsClients : clients;
-    set.set(ws, map);
-    const sm = onMars ? mars! : sim;
-    ws.send(JSON.stringify(snapshot(sm, viewFor(sm.use(), map))));
-    sim.use();
-    ws.on('close', () => set.delete(ws));
-    ws.on('error', () => set.delete(ws));
-  });
-});
+// Only the reader owns the public listener. The simulation retains every mutation,
+// the Chronicle and all checkpoint operations on its original serial queue.
+const socketDir = mkdtempSync(path.join(tmpdir(), 'letopis-map-'));
+const socketPath = process.platform === 'win32'
+  ? '\\\\.\\pipe\\letopis-' + randomUUID()
+  : path.join(socketDir, 'owner.sock');
+const reader = new Worker(new URL('./mapReader.js', import.meta.url), { workerData: { socketPath, port: PORT, statsFile: path.join(DATA, 'letopis.db') } });
+let readerFailed = false;
+let acknowledge: (() => void) | undefined;
+function readerLost(error: Error) {
+  if (readerFailed) return;
+  readerFailed = true;
+  console.error('Map reader unavailable; checkpointing the simulation owner', error);
+  acknowledge?.();
+  shutdown();
+}
+reader.on('error', readerLost);
+reader.on('exit', code => readerLost(new Error('Map reader exited: ' + code)));
+process.on('exit', () => rmSync(socketDir, { recursive: true, force: true }));
 
-function broadcast(sim: Simulation, clients: Map<WebSocket, string | null>, pendingEvents: TickMessage['events']) {
-  if (!clients.size) {
-    sim.treeChanges = [];
-    sim.roadChanges = [];
-    return;
-  }
-  const base = { time: sim.timeInfo(SPEED), events: pendingEvents, population: sim.s.people.length };
-  const all: Moving = movingOf(sim);
-  const explored = sim.exploredDirty;
-  sim.exploredDirty = false;
-  // one message for every map somebody looks at
-  const sent = new Map<string, string>();
-  for (const [ws, map] of clients) {
-    if (ws.readyState !== WebSocket.OPEN) continue;
-    const v = viewFor(sim, map);
-    let data = sent.get(v.key);
-    if (!data) sent.set(v.key, (data = JSON.stringify(tickFor(sim, v, base, all, explored, sim.treeChanges, sim.roadChanges))));
-    ws.send(data);
-  }
-  sim.treeChanges = [];
-  sim.roadChanges = [];
+async function sendToReader(message: PublishedFrame | SecretUpdate, transfer?: ArrayBuffer[]) {
+  const accepted = new Promise<void>(resolve => { acknowledge = resolve; });
+  reader.once('message', acknowledge!);
+  reader.postMessage(message, transfer);
+  await accepted;
+  acknowledge = undefined;
 }
 
+async function publishFrame() {
+  if (readerFailed) return;
+  const earth = planetFrame(sim.use(), SPEED, pendingEvents, store, infoFor, discoveries.read(sim.s), panelStats(sim));
+  const red = mars ? planetFrame(mars.use(), SPEED, marsPending, store, infoFor, discoveries.read(mars.s), panelStats(mars)) : null;
+  sim.use();
+  const accepted = sendToReader({ earth, mars: red, grew: sim.grew }, red ? [earth.rows.buffer, red.rows.buffer] : [earth.rows.buffer]);
+  for (const planet of red ? [sim, mars!] : [sim]) {
+    planet.treeChanges = [];
+    planet.roadChanges = [];
+    planet.exploredDirty = false;
+  }
+  await accepted;
+  // The map is already serving before the one-time historical read for a new planet.
+  if (!readerFailed && (!earth.discoveries || (red && !red.discoveries))) {
+    reader.postMessage({ discoveryInit: true, earth: discoveries.prime(sim.s), mars: mars && discoveries.prime(mars.s) });
+  }
+}
 function shutdown() {
   if (stopping) return;
   stopping = true;
   clearTimeout(timer);
   server.close();
+  // A tick may still be waiting for the reader to accept its completed frame.
+  // Process exit closes the reader after the serialized checkpoint finishes.
   log('Stopping Letopis; waiting for the checkpoint');
   void exclusive(async () => {
     flush();
     if (mars) flush(mars);
     await save();
     store.db.close();
-  }).then(() => process.exit(0), fatal);
+  }).then(() => process.exit(readerFailed ? 1 : 0), fatal);
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
-server.listen(PORT, process.env.LETOPIS_HOST, () => {
-  log('Letopis listening', (server.address() as { port: number }).port);
+server.listen(socketPath, () => {
   flush();
   sim.events = [];
-  const extinct = allExtinct();
-  schedule(extinct ? restartWorld : tick, extinct ? 60_000 : 0);
+  reader.once('message', (port: number) => {
+    log('Letopis listening', port);
+    const extinct = allExtinct();
+    schedule(extinct ? restartWorld : tick, extinct ? 60_000 : 0);
+  });
+  void publishFrame().catch(fatal);
 });

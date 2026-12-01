@@ -2711,11 +2711,37 @@ export class Simulation {
     return c ? { id: c.id, name: this.nameOf(c), title: this.chiefTitleOf(b) } : null;
   }
 
+  personRow(id: number): PersonRow | undefined {
+    const p = this.byId.get(id);
+    if (!p) return undefined;
+    return [p.id, Math.round(p.x * 10), Math.round(p.y * 10), TASKS.indexOf(p.task), p.bandId, Math.floor(this.ageOf(p)), p.sex,
+      this.bandById.get(p.bandId)?.chiefId === p.id ? 1 : 0, p.fame ?? 0];
+  }
+
   personRows(): PersonRow[] {
     const chiefs = new Set(this.s.bands.map((b) => b.chiefId));
     return this.s.people.map((p) => [
       p.id, Math.round(p.x * 10), Math.round(p.y * 10), TASKS.indexOf(p.task), p.bandId, Math.floor(this.ageOf(p)), p.sex, chiefs.has(p.id) ? 1 : 0, p.fame ?? 0,
     ]);
+  }
+
+  // Row storage crosses the thread boundary by transfer. All nine wire fields
+  // remain JavaScript numbers, including IDs outside the 32-bit range.
+  packedPersonRows(): Float64Array<ArrayBuffer> {
+    const rows = new Float64Array(this.s.people.length * 9);
+    let offset = 0;
+    for (const p of this.s.people) {
+      rows[offset++] = p.id;
+      rows[offset++] = Math.round(p.x * 10);
+      rows[offset++] = Math.round(p.y * 10);
+      rows[offset++] = TASKS.indexOf(p.task);
+      rows[offset++] = p.bandId;
+      rows[offset++] = Math.floor(this.ageOf(p));
+      rows[offset++] = p.sex;
+      rows[offset++] = this.bandById.get(p.bandId)?.chiefId === p.id ? 1 : 0;
+      rows[offset++] = p.fame ?? 0;
+    }
+    return rows;
   }
 
   exploredB64(): string {

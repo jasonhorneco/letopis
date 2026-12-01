@@ -32,7 +32,7 @@ function bits(a: Uint8Array): string {
   return b64encode(bytes);
 }
 
-const inside = (v: View, x: number, y: number) => x >= v.x0 - 0.5 && y >= v.y0 - 0.5 && x < v.x0 + v.w - 0.5 && y < v.y0 + v.h - 0.5;
+export const inside = (v: View, x: number, y: number) => x >= v.x0 - 0.5 && y >= v.y0 - 0.5 && x < v.x0 + v.w - 0.5 && y < v.y0 + v.h - 0.5;
 
 export function worldInfoFor(sm: Simulation, v: View): WorldInfo {
   const t = sm.t;
@@ -55,7 +55,23 @@ export function worldInfoFor(sm: Simulation, v: View): WorldInfo {
 
 /** villages, people and ships of the view, in its own coordinates */
 export type Moving = Required<Pick<SnapshotMessage, 'bands' | 'people' | 'seas'>>;
-export const movingOf = (sm: Simulation): Moving => ({ bands: sm.bandViews(), people: sm.personRows(), seas: sm.seaViews() });
+export const movingOf = (sm: Simulation, people = sm.personRows()): Moving => ({ bands: sm.bandViews(), people, seas: sm.seaViews() });
+
+export type PeopleRegion = { left: number; top: number; right: number; bottom: number; focus?: number } | { focus: number };
+
+export function localPerson(row: PersonRow | undefined, v: View): PersonRow | undefined {
+  return row && inside(v, row[1] / 10, row[2] / 10) ? localPeople([row], v)[0] : undefined;
+}
+
+export function localPeople(rows: PersonRow[], v: View): PersonRow[] {
+  if (!v.x0 && !v.y0) return rows;
+  return rows.map((row) => {
+    const r = [...row] as PersonRow;
+    r[1] -= v.x0 * 10;
+    r[2] -= v.y0 * 10;
+    return r;
+  });
+}
 
 function moving(all: Moving, v: View): Moving {
   const { bands, people, seas } = all;

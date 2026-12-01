@@ -11,13 +11,17 @@ mkdirSync('dist/public', { recursive: true });
 cpSync('public', 'dist/public', { recursive: true });
 
 await build({
-  entryPoints: ['src/server/index.ts'],
+  entryPoints: {
+    server: 'src/server/index.ts',
+    mapReader: 'src/server/mapReader.ts',
+    'stats-query': 'src/server/stats-query.js',
+  },
   bundle: true,
   platform: 'node',
   target: 'node22',
   format: 'esm',
-  outfile: 'dist/server.js',
-  external: ['ws'],
+  outdir: 'dist',
+  external: ['ws', './stats-query.js'],
   sourcemap: true,
 });
 
