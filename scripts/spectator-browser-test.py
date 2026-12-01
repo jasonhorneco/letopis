@@ -97,6 +97,8 @@ class Handler(BaseHTTPRequestHandler):
             path = path.removeprefix('/mars')
         if path.startswith('/api/'):
             CALLS.append(path)
+        if path == '/api/map-frame':
+            return self.send(frame(planet))
         if path == '/api/world':
             return self.send(frame(planet)['world'])
         if path == '/api/snapshot':
@@ -136,7 +138,7 @@ def open_page(browser, origin, planet, *, color_scheme='light'):
         sockets.append(ws)
         ws.send(json.dumps(frame(planet)['snap']))
 
-    page.route_web_socket('**/ws', websocket)
+    page.route_web_socket('**/ws**', websocket)
     page.on('pageerror', lambda error: errors.append(str(error)))
     suffix = 'mars/' if planet == MARS else ''
     page.goto(f'{origin}/{suffix}', wait_until='domcontentloaded', timeout=15000)
@@ -264,7 +266,7 @@ def test(browser, origin):
     assert rgb_count(canvas, gold) <= baseline_gold + 3, 'disabled holder rings remained in the scene'
     assert not errors, errors
     assert len([call for call in CALLS if '/api/discoveries' in call]) == 1
-    assert {urlsplit(call).path.rsplit("/",1)[-1] for call in CALLS} <= {"world", "snapshot", "chronicle", "secrets", "planets", "discoveries"}, CALLS
+    assert {urlsplit(call).path.rsplit("/",1)[-1] for call in CALLS} <= {"map-frame", "secrets", "planets", "discoveries"}, CALLS
     print('Mocked mobile Chromium passed canvas influence/holder rendering, kingdom legend, live tech loss, recorded transfer and both picker entry points.', flush=True)
     context.close()
 
