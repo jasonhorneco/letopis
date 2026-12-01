@@ -106,7 +106,7 @@ export interface BandView {
   settled: boolean;
   settlementName: string | null;
   techs: string[];
-  /** tech ids, for the page to decide what it draws */
+  /** stable tech IDs in the same order as techs, for rendering and holder selection */
   techIds: string[];
   /** the head of the band: name and title */
   chief: { id: number; name: string; title: string } | null;

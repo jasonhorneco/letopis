@@ -2,6 +2,7 @@ import { Application } from 'pixi.js';
 import { Atlas, WorldRenderer, iso, TW, TH } from './render';
 import { Soundscape } from './sound';
 import { Music } from './music';
+import { createSpectator } from './spectator';
 
 /** quiet music of the age (set up with the sound panel further down) */
 const music = new Music();
@@ -87,6 +88,12 @@ $('#stage').appendChild(app.canvas);
 const atlas = await Atlas.load('sprites', __BUILD__);
 const r = new WorldRenderer(app, atlas);
 r.peopleLayer.sortableChildren = true;
+const spectator = createSpectator({
+  renderer: r, tileWidth: TW, tileHeight: TH, decode: b64decode,
+  catalog: TECH_LIST, translate: T, escape: esc, techName: TECH_ID,
+  bandName: (band) => band.settlementName ? VILLAGE(band.settlementName) : B(band.name),
+  year: fmtYear, eventText: evText, getBands: () => bands, getFeed: () => feed, openCard,
+});
 
 // ---------- camera ----------
 
@@ -259,6 +266,7 @@ function onSnapshot(m: SnapshotMessage) {
   $('#born').textContent = num(m.totalBorn);
   $('#died').textContent = num(m.totalDied);
   renderSide();
+  spectator.frameChanged();
 }
 
 function onTick(m: TickMessage) {
@@ -273,6 +281,7 @@ function onTick(m: TickMessage) {
   r.fleet.updateSeas(m.seas ?? [], m.time.tickMs);
   applyTime(m.time, m.population);
   for (const e of m.events) addEvent(e, true);
+  spectator.frameChanged();
   // the open card keeps the age current while the years pass
   const ageEl = document.getElementById('pAge');
   if (ageEl && r.selectedId !== null) {
@@ -432,7 +441,7 @@ function renderSide() {
         const who = d.pid ? `<a href="#" class="ref" data-person="${d.pid}">${esc(P(d.who))}</a>` : esc(P(d.who));
         const band = d.band ? ` <span class="muted">(${esc(BL(d.band.replace(/^рода/, 'Родът').replace(/^селото/, 'Селото').replace(/^града/, 'Градът')))})</span>` : '';
         const yr = `<span class="yr">${fmtYear(d.year)}</span>`;
-        return `<li><b>${esc(TECH_ID(d.tech, d.name))}</b> - ${DE ? `${who}${band}, ${yr}` : `${T('открито от', 'discovered by', '')} ${who}${band} ${T('през', 'in', '')} ${yr}`}</li>`;
+        return `<li><b>${esc(TECH_ID(d.tech, d.name))}</b> - ${DE ? `${who}${band}, ${yr}` : `${T('открито от', 'discovered by', '')} ${who}${band} ${T('през', 'in', '')} ${yr}`} ${spectator.button(d.tech, T('На картата', 'Show holders', 'Wissensträger zeigen'))}</li>`;
       };
       const byId = new Map(ds.map((d) => [d.tech, d]));
       // every age with all its discoveries, like the secrets: the ones still to come are grey and only described
@@ -947,7 +956,7 @@ function showBand(b: BandView) {
     ${b.style && WAYS[b.style] ? `<div>${T('Начин на живот', 'Way of life', 'Lebensweise')}: ${esc(L3(...WAYS[b.style]))}</div>` : ''}
     <div class="kpis"><div><span>${T('Хора', 'People', 'Menschen')}</span><b>${shortNum(b.size * r.popScale, LANG)}</b></div><div><span>${T('Деца', 'Children', 'Kinder')}</span><b>${shortNum(kidsN * r.popScale, LANG)}</b></div><div><span>${T('Запаси', 'Food', 'Vorräte')}</span><b>${b.food}</b></div></div>
     <h3>${T('Какво правят сега', 'What they are doing', 'Was sie gerade tun')}</h3><ul class="deeds">${[...tasks].sort((a, c) => c[1] - a[1]).map(([t, n]) => `<li>${n} ${esc(t)}</li>`).join('')}</ul>
-    <h3>${T('Какво знаят', 'What they know', 'Was sie wissen')}</h3><div class="techs">${b.techs.map((t) => `<span class="pill">${esc(TECH(t))}</span>`).join('') || `<span class="muted">${T('Още нищо', 'Nothing yet', 'Noch nichts')}</span>`}</div>
+    <h3>${T('Какво знаят', 'What they know', 'Was sie wissen')}</h3><div class="techs">${b.techs.map((t, i) => spectator.button(b.techIds[i], TECH(t)) || `<span class="pill">${esc(TECH(t))}</span>`).join('') || `<span class="muted">${T('Още нищо', 'Nothing yet', 'Noch nichts')}</span>`}</div>
     <h3>${T('Хората', 'The people', 'Die Menschen')}</h3><div class="names">${members.slice(0, 50).map((p) => `<a href="#" data-person="${p[0]}">…</a>`).join(', ')}${(() => {
       // a few dozen by name, the rest only as the number of the real world
       const more = Math.round(b.size * r.popScale) - Math.min(50, members.length);
@@ -1248,7 +1257,7 @@ function setupMenu(inApp: boolean) {
     for (const el of els) if (el) g.appendChild(el);
     menu.appendChild(g);
   };
-  group('Изглед', 'View', 'Ansicht', $('#tourBtn'), $('#nightBtn'), $('#planetBtn'), ...(inApp ? [maps, $('#sideToggle')] : []));
+  group('Изглед', 'View', 'Ansicht', spectator.menuButton, $('#tourBtn'), $('#nightBtn'), $('#planetBtn'), ...(inApp ? [maps, $('#sideToggle')] : []));
   group('Звук', 'Sound', 'Ton', wraps.find((w) => w.querySelector('#soundBtn')) ?? null);
   group('Настройки', 'Settings', 'Einstellungen', wraps.find((w) => w.classList.contains('app-wrap')) ?? null, $('#realBtn'), $('#kidsBtn'), $('#langSel'), $('#helpBtn'));
   if (inApp) document.body.append(btn, menu);

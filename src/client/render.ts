@@ -370,6 +370,7 @@ export class WorldRenderer {
   nightAt = 0;
   /** zoomed far out: the whole map is one ready picture instead of tens of thousands of sprites */
   farLayer = new Container();
+  spectatorLayers: Graphics[] = [];
   farSprite: Sprite | null = null;
   farKey = '';
   farAt = 0;
@@ -1885,7 +1886,7 @@ export class WorldRenderer {
     this.world.position.set(0, 0);
     this.world.scale.set(1);
     for (const c of this.chunkViews) for (const part of c.parts) part.visible = true;
-    const hide = [this.farLayer, this.realmLayer, this.campLayer, this.peopleLayer, this.glowLayer, this.labelLayer];
+    const hide = [this.farLayer, this.realmLayer, this.campLayer, this.peopleLayer, this.glowLayer, this.labelLayer, ...this.spectatorLayers];
     const was = hide.map((l) => l.visible);
     for (const l of hide) l.visible = false;
     for (const l of [this.waterLayer, this.terrainLayer, this.snowLayer, this.objLayer, this.fogLayer]) l.visible = true;
