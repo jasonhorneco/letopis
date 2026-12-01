@@ -53,14 +53,21 @@ const earthRoot = BASE ? new URL('../', pageRoot) : pageRoot;
 /** the Earth can grow by whole maps: this page shows the whole world ('all') or one map ('gx,gy') */
 let viewMap = BASE ? 'all' : store<string>('letopis.view', 'all');
 /** questions about places on the map carry the view, so the server answers in its coordinates */
-const viewed = (path: string) => (/^\/api\/(world|snapshot|band\/)/.test(path) && viewMap !== 'all' ? `${path}${path.includes('?') ? '&' : '?'}map=${viewMap}` : path);
+const viewed = (path: string) => (/^\/api\/(world|map-frame|band\/|person\/)/.test(path) && viewMap !== 'all' ? `${path}${path.includes('?') ? '&' : '?'}map=${viewMap}` : path);
 async function api<T>(path: string, signal?: AbortSignal): Promise<T> {
   const r = await fetch(new URL(viewed(path).slice(1), pageRoot), { signal });
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json() as Promise<T>;
 }
-// the world, the people and the latest chronicle are asked for at once, while the sprites still load
-const early = { world: api<WorldInfo>('/api/world'), snap: api<SnapshotMessage>('/api/snapshot'), recent: api<ChronicleEntry[]>('/api/chronicle?limit=120') };
+interface InitialFrame {
+  world: WorldInfo;
+  snap: SnapshotMessage;
+  recent?: ChronicleEntry[];
+}
+
+// Fetch the coherent, resident-free frame while the sprites load.
+const early = api<InitialFrame>('/api/map-frame', AbortSignal.timeout(6500))
+  .then(frame => frame?.world?.worldId && frame.snap?.peopleDeferred ? frame : null).catch(() => null);
 
 // ---------- state ----------
 
@@ -69,6 +76,9 @@ let tour = store('letopis.tour', false);
 let bands: BandView[] = [];
 let people: PersonRow[] = [];
 let worldId = '';
+let displayedTick = -1;
+let worldStartedAt: number;
+let info: WorldInfo;
 let lastEventId = 0;
 let tickMs = 10000;
 let lastTickAt = performance.now();
@@ -99,6 +109,13 @@ const spectator = createSpectator({
 // ---------- camera ----------
 
 const cam = { x: 0, y: 0, zoom: 1, tx: 0, ty: 0, tz: 1 };
+let overviewUntilInteraction = false;
+let zoomChangedAt = -Infinity;
+
+function noteZoom() {
+  overviewUntilInteraction = false;
+  zoomChangedAt = performance.now();
+}
 /** person the camera follows; the card stays beside the selected person */
 let follow: number | null = null;
 let cardPos: { x: number; y: number } | null = null;
@@ -108,6 +125,7 @@ function applyCam() {
   r.world.position.set(app.screen.width / 2 - cam.x * cam.zoom, app.screen.height / 2 - cam.y * cam.zoom);
 }
 function lookAt(x: number, y: number, zoom?: number, instant = false) {
+  if (!instant) overviewUntilInteraction = false;
   const p = r.tileTop(x, y);
   cam.tx = p.x;
   cam.ty = p.y;
@@ -151,7 +169,7 @@ canvas.addEventListener('pointermove', (e) => {
   cam.x -= dx / cam.zoom; cam.y -= dy / cam.zoom;
   cam.tx = cam.x; cam.ty = cam.y;
   last = { x: e.clientX, y: e.clientY };
-  if (moved > 6) { stopTour(); follow = null; }
+  if (moved > 6) { overviewUntilInteraction = false; stopTour(); follow = null; }
 });
 /** a quick second tap zooms in there; a single tap still picks, a moment later */
 let lastTap = { t: 0, x: 0, y: 0 }, tapTimer = 0;
@@ -185,6 +203,7 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 /** zoom keeping the point under the cursor (or between the fingers) in place */
 function zoomBy(f: number, sx = app.screen.width / 2, sy = app.screen.height / 2) {
+  noteZoom();
   const z0 = cam.zoom;
   const z1 = Math.max(0.18, Math.min(MAX_ZOOM, z0 * f));
   const W = app.screen.width, H = app.screen.height;
@@ -195,8 +214,8 @@ function zoomBy(f: number, sx = app.screen.width / 2, sy = app.screen.height / 2
   }
   cam.zoom = cam.tz = z1;
 }
-$('#zoomIn').onclick = () => { cam.tz = Math.min(MAX_ZOOM, cam.tz * 1.4); };
-$('#zoomOut').onclick = () => { cam.tz = Math.max(0.18, cam.tz / 1.4); };
+$('#zoomIn').onclick = () => { noteZoom(); cam.tz = Math.min(MAX_ZOOM, cam.tz * 1.4); };
+$('#zoomOut').onclick = () => { noteZoom(); cam.tz = Math.max(0.18, cam.tz / 1.4); };
 
 function pick(sx: number, sy: number) {
   const wx = (sx - r.world.x) / cam.zoom, wy = (sy - r.world.y) / cam.zoom;
@@ -254,8 +273,9 @@ function applyTime(t: TickMessage['time'], population: number) {
 }
 
 function onSnapshot(m: SnapshotMessage) {
+  displayedTick = m.time.tick;
   bands = m.bands;
-  people = m.people;
+  if (!m.peopleDeferred) people = m.people;
   if (m.trees) r.setTrees(m.trees);
   if (m.roads) r.setRoads(m.roads);
   r.setExplored(b64decode(m.explored));
@@ -271,14 +291,16 @@ function onSnapshot(m: SnapshotMessage) {
 }
 
 function onTick(m: TickMessage) {
+  displayedTick = m.time.tick;
   bands = m.bands;
-  people = m.people;
+  const currentPeople = m.peopleRevision === viewportRevision;
+  if (currentPeople) people = m.people;
   if (m.explored) r.setExplored(b64decode(m.explored));
   if (m.trees) r.updateTrees(m.trees);
   if (m.roads) r.updateRoads(m.roads);
   setScale(m.time.year, m.population);
   r.updateBands(bands, kids);
-  r.updatePeople(people, bandColors(), m.time.tickMs);
+  if (currentPeople) r.updatePeople(people, bandColors(), m.time.tickMs);
   r.fleet.updateSeas(m.seas ?? [], m.time.tickMs);
   applyTime(m.time, m.population);
   for (const e of m.events) addEvent(e, true);
@@ -307,15 +329,58 @@ setInterval(() => void checkVersion(), 60_000);
   if (!Number.isNaN(t.getTime())) $('#build').title = `${T('от', 'built', 'Stand:')} ${t.toLocaleString(LOCALE)}`;
 }
 
+let activeSocket: WebSocket | undefined;
+let viewportRevision = 0;
+let viewportKey = '';
+let viewportAt = -Infinity;
+
+function sendViewport(now: number) {
+  if (activeSocket?.readyState !== WebSocket.OPEN || now - viewportAt < 200 || now - zoomChangedAt < 120) return;
+  viewportAt = now;
+  const focus = follow ?? r.selectedId ?? undefined;
+  let region: { left: number; top: number; right: number; bottom: number; focus?: number }
+    | { focus: number } | null = focus === undefined ? null : { focus };
+  // Use the camera destination so one zoom click does not subscribe to every easing frame.
+  if (cam.tz > 0.4 && !overviewUntilInteraction) {
+    const [x, y] = camTile(cam.tx, cam.ty);
+    const radius = (app.screen.width / TW + app.screen.height / TH) / (2 * cam.tz) + 12;
+    const low = (p: number) => Math.floor((p - radius) / 8) * 8;
+    const high = (p: number) => Math.ceil((p + radius) / 8) * 8;
+    region = { left: low(x), top: low(y), right: high(x), bottom: high(y), focus };
+  }
+  const key = JSON.stringify(region);
+  if (key === viewportKey) return;
+  viewportKey = key;
+  activeSocket.send(JSON.stringify({ t: 'viewport', revision: ++viewportRevision, region }));
+}
+
 function connect() {
-  const socketUrl = new URL(viewMap === 'all' ? 'ws' : `ws?map=${viewMap}`, pageRoot);
+  const socketUrl = new URL('ws', pageRoot);
+  socketUrl.searchParams.set('overview', '1');
+  socketUrl.searchParams.set('world', worldId);
+  socketUrl.searchParams.set('terrain', JSON.stringify(info.grid?.open ?? []));
+  if (viewMap !== 'all') socketUrl.searchParams.set('map', viewMap);
   socketUrl.protocol = socketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(socketUrl);
+  activeSocket = ws;
+  viewportRevision = 0;
+  viewportKey = people.length ? '' : 'null';
+  viewportAt = -Infinity;
   ws.onmessage = (ev) => {
+    if (activeSocket !== ws) return;
     const m = JSON.parse(ev.data);
-    if (m.t === 'snapshot') onSnapshot(m);
-    else if (m.t === 'tick') onTick(m);
-    else if (m.t === 'newworld') location.reload();
+    if (m.t === 'snapshot' || m.t === 'tick') {
+      if (m.time.startedAt !== worldStartedAt) { location.reload(); return; }
+      if (m.time.tick < displayedTick) return;
+      if (m.t === 'snapshot') onSnapshot(m);
+      else onTick(m);
+    } else if (m.t === 'people' && m.revision === viewportRevision) {
+      people = m.people;
+      r.updatePeople(people, bandColors(), 400);
+      const age = document.getElementById('pAge');
+      const selected = people.find(row => row[0] === r.selectedId);
+      if (age && selected) age.textContent = String(selected[5]);
+    } else if (m.t === 'newworld') location.reload();
     // a ship opened a new map: load the world again, looking at the same place
     else if (m.t === 'grew') {
       const [x, y] = camTile();
@@ -324,6 +389,8 @@ function connect() {
   };
   ws.onopen = () => { $('#conn').classList.remove('off'); void checkVersion(); };
   ws.onclose = () => {
+    if (activeSocket !== ws) return;
+    activeSocket = undefined;
     $('#conn').classList.add('off');
     setTimeout(connect, 3000);
   };
@@ -782,13 +849,18 @@ $('#card').addEventListener('click', (e) => {
 });
 
 async function showPerson(id: number) {
-  const d = await api<PersonDetail>(`/api/person/${id}`).catch(() => null);
+  const d = await api<PersonDetail>(`/api/person/${id}?position=1`).catch(() => null);
   if (!d) return;
   // the first people have no parents: the world starts with them
   const link = (p: { id: number; name: string } | null) => (p ? `<a href="#" data-person="${p.id}">${esc(P(p.name))}</a>` : `<span class="muted">${d.generation <= 1 ? T('от първите хора', 'one of the first people', 'aus der ersten Generation') : T('неизвестен', 'unknown', 'unbekannt')}</span>`);
   const fam = famousByName(d.name);
   const genes = Object.entries(d.genes).map(([k, v]) => `<div class="gene"><span>${esc(GENE(k))}</span><div class="bar"><i style="width:${v}%"></i></div></div>`).join('');
   const alive = d.diedYear === null;
+  if (alive && d.position && !people.some(row => row[0] === id)) {
+    overviewUntilInteraction = false;
+    people = [d.position, ...people];
+    r.updatePeople(people, bandColors(), 400);
+  }
   // someone at home (not drawn) steps out to be followed
   if (alive && !r.people.has(id) && people.some((p) => p[0] === id)) r.select(id);
   const live = r.people.get(id);
@@ -943,6 +1015,7 @@ function kingdomHtml(k: BandView['kingdom']): string {
 function showBand(b: BandView) {
   const members = people.filter((p) => p[4] === b.id);
   const kidsN = members.filter((p) => p[5] < 12).length;
+  const sampled = members.length < b.size;
   const tasks = new Map<string, number>();
   for (const p of members) {
     const t = TASK(r.nightTask(p[0], p[3]) ?? TASK_NAMES[TASKS[p[3]]]);
@@ -955,8 +1028,8 @@ function showBand(b: BandView) {
     ${kingdomHtml(b.kingdom)}
     ${originHtml(b.founder, b.from)}
     ${b.style && WAYS[b.style] ? `<div>${T('Начин на живот', 'Way of life', 'Lebensweise')}: ${esc(L3(...WAYS[b.style]))}</div>` : ''}
-    <div class="kpis"><div><span>${T('Хора', 'People', 'Menschen')}</span><b>${shortNum(b.size * r.popScale, LANG)}</b></div><div><span>${T('Деца', 'Children', 'Kinder')}</span><b>${shortNum(kidsN * r.popScale, LANG)}</b></div><div><span>${T('Запаси', 'Food', 'Vorräte')}</span><b>${b.food}</b></div></div>
-    <h3>${T('Какво правят сега', 'What they are doing', 'Was sie gerade tun')}</h3><ul class="deeds">${[...tasks].sort((a, c) => c[1] - a[1]).map(([t, n]) => `<li>${n} ${esc(t)}</li>`).join('')}</ul>
+    <div class="kpis"><div><span>${T('Хора', 'People', 'Menschen')}</span><b>${shortNum(b.size * r.popScale, LANG)}</b></div>${sampled ? '' : `<div><span>${T('Деца', 'Children', 'Kinder')}</span><b>${shortNum(kidsN * r.popScale, LANG)}</b></div>`}<div><span>${T('Запаси', 'Food', 'Vorräte')}</span><b>${b.food}</b></div></div>
+    <h3>${sampled ? T('Дейности на видимите жители', 'Visible residents’ activities', 'Tätigkeiten sichtbarer Bewohner') : T('Какво правят сега', 'What they are doing', 'Was sie gerade tun')}</h3><ul class="deeds">${[...tasks].sort((a, c) => c[1] - a[1]).map(([t, n]) => `<li>${n} ${esc(t)}</li>`).join('')}</ul>
     <h3>${T('Какво знаят', 'What they know', 'Was sie wissen')}</h3><div class="techs">${b.techs.map((t, i) => spectator.button(b.techIds[i], TECH(t)) || `<span class="pill">${esc(TECH(t))}</span>`).join('') || `<span class="muted">${T('Още нищо', 'Nothing yet', 'Noch nichts')}</span>`}</div>
     <h3>${T('Хората', 'The people', 'Die Menschen')}</h3><div class="names">${members.slice(0, 50).map((p) => `<a href="#" data-person="${p[0]}">…</a>`).join(', ')}${(() => {
       // a few dozen by name, the rest only as the number of the real world
@@ -1147,8 +1220,8 @@ planetBtn.onclick = () => { location.href = new URL(BASE ? './' : 'mars/', earth
 // ---------- more maps: the whole world or one map at a time ----------
 
 /** the tile in the middle of the screen */
-function camTile(): [number, number] {
-  const a = cam.x / (TW / 2), b = cam.y / (TH / 2);
+function camTile(x = cam.x, y = cam.y): [number, number] {
+  const a = x / (TW / 2), b = y / (TH / 2);
   return [(a + b) / 2, (b - a) / 2];
 }
 
@@ -1250,7 +1323,7 @@ function setupMenu(inApp: boolean) {
     slider.type = 'range'; slider.min = '0'; slider.max = '1000';
     slider.setAttribute('aria-label', T('Мащаб', 'Zoom', 'Zoom'));
     const lo = Math.log(0.18), hi = Math.log(MAX_ZOOM);
-    slider.oninput = () => { cam.tz = Math.exp(lo + (hi - lo) * Number(slider.value) / 1000); };
+    slider.oninput = () => { noteZoom(); cam.tz = Math.exp(lo + (hi - lo) * Number(slider.value) / 1000); };
     let held = false;
     slider.onpointerdown = () => { held = true; };
     slider.onpointerup = slider.onpointercancel = () => { held = false; };
@@ -1333,6 +1406,7 @@ function frameStep(t: { deltaMS: number; deltaTime: number }) {
   cam.zoom += (cam.tz - cam.zoom) * k;
   applyCam();
   r.frame(t.deltaTime, Date.now());
+  sendViewport(now);
   sound.frame(cam.x, cam.y, cam.zoom, app.screen.width / 2);
   // nothing moves when zoomed far out: while the camera rests too, draw a few times a second only
   const resting = Math.abs(cam.tx - cam.x) + Math.abs(cam.ty - cam.y) < 0.5 && Math.abs(cam.tz - cam.zoom) < 0.002;
@@ -1344,34 +1418,62 @@ function frameStep(t: { deltaMS: number; deltaTime: number }) {
 
 // ---------- start ----------
 
-const info = await early.world;
-worldId = info.worldId;
-const seenBefore = store<number>(`letopis.seen.${worldId}`, 0);
-lastEventId = Number.isSafeInteger(seenBefore) && seenBefore > 0 ? seenBefore : 0;
-r.setWorld(info);
-api<{ found: SecretFind[] }>('/api/secrets').then((s) => r.setSecrets(s.found.map((f) => f.k))).catch(() => r.setSecrets([]));
-const snap = await early.snap;
-onSnapshot(snap);
-const recent = await early.recent;
-for (const e of recent.reverse()) addEvent(e, false);
-renderSide();
-// the server shows the whole world when the remembered map is gone (a new world)
-if (!BASE && (info.view ? `${info.view[0]},${info.view[1]}` : 'all') !== viewMap) { viewMap = info.view ? `${info.view[0]},${info.view[1]}` : 'all'; save('letopis.view', viewMap); }
-setupMaps();
-let focus: { x: number; y: number; zoom?: number; band?: number } | null = null;
-try { focus = JSON.parse(sessionStorage.getItem('letopis.focus') ?? 'null'); sessionStorage.removeItem('letopis.focus'); } catch { /* none */ }
-if (focus) {
-  lookAt(focus.x, focus.y, focus.zoom ?? 1.3, true);
-  if (focus.band) void showGoneBand(focus.band);
-} else if (bands.length) {
-  const cx = bands.reduce((s, b) => s + b.x, 0) / bands.length;
-  const cy = bands.reduce((s, b) => s + b.y, 0) / bands.length;
-  lookAt(cx, cy, 1.3, true);
-} else {
-  const c = iso(info.w / 2, info.h / 2);
-  cam.x = cam.tx = c.x; cam.y = cam.ty = c.y;
+const initial = await early;
+if (initial) start(initial);
+else {
+  const retry = document.createElement('button');
+  retry.className = 'btn';
+  retry.textContent = T('Картата не се зареди. Опитай отново', 'The map did not load. Try again', 'Die Karte wurde nicht geladen. Erneut versuchen');
+  retry.onclick = () => location.reload();
+  $('#loading').replaceChildren(retry);
 }
-void TW; void TH;
-$('#loading').remove();
-connect();
-void whileAway(seenBefore);
+
+function mergeHistory(recent: ChronicleEntry[]) {
+  const unique = new Map(recent.map(event => [event.id, event]));
+  // Keep the live copy of a duplicate and place delayed history below newer events.
+  for (const event of feed) unique.set(event.id, event);
+  const ordered = [...unique.values()].sort((a, b) => b.id - a.id).slice(0, 300);
+  feed.splice(0, feed.length, ...ordered);
+  if (ordered.length) {
+    lastEventId = Math.max(lastEventId, ordered[0].id);
+    save(`letopis.seen.${worldId}`, lastEventId);
+  }
+  if (activeTab === 'chronicle') renderSide();
+}
+
+function start({ world, snap, recent }: InitialFrame) {
+  info = world;
+  worldId = info.worldId;
+  worldStartedAt = snap.time.startedAt;
+  const seenBefore = store<number>(`letopis.seen.${worldId}`, 0);
+  lastEventId = Number.isSafeInteger(seenBefore) && seenBefore > 0 ? seenBefore : 0;
+  r.setWorld(info);
+  api<{ found: SecretFind[] }>('/api/secrets').then((s) => r.setSecrets(s.found.map((f) => f.k))).catch(() => r.setSecrets([]));
+  onSnapshot(snap);
+  if (Array.isArray(recent)) mergeHistory(recent);
+  // the server shows the whole world when the remembered map is gone (a new world)
+  if (!BASE && (info.view ? `${info.view[0]},${info.view[1]}` : 'all') !== viewMap) { viewMap = info.view ? `${info.view[0]},${info.view[1]}` : 'all'; save('letopis.view', viewMap); }
+  setupMaps();
+  let focus: { x: number; y: number; zoom?: number; band?: number } | null = null;
+  try { focus = JSON.parse(sessionStorage.getItem('letopis.focus') ?? 'null'); sessionStorage.removeItem('letopis.focus'); } catch { /* none */ }
+  overviewUntilInteraction = !!snap.peopleDeferred && snap.population >= 25_000 && !focus && !tour;
+  if (focus) {
+    lookAt(focus.x, focus.y, focus.zoom ?? 1.3, true);
+    if (focus.band) void showGoneBand(focus.band);
+  } else if (bands.length) {
+    const cx = bands.reduce((s, b) => s + b.x, 0) / bands.length;
+    const cy = bands.reduce((s, b) => s + b.y, 0) / bands.length;
+    lookAt(cx, cy, overviewUntilInteraction ? 0.45 : 1.3, true);
+  } else {
+    const c = iso(info.w / 2, info.h / 2);
+    cam.x = cam.tx = c.x; cam.y = cam.ty = c.y;
+  }
+  void TW; void TH;
+  $('#loading').remove();
+  connect();
+  void whileAway(seenBefore);
+  if (!Array.isArray(recent)) {
+    void api<ChronicleEntry[]>('/api/chronicle?limit=120', AbortSignal.timeout(4000))
+      .then(history => { if (Array.isArray(history)) mergeHistory(history); }).catch(() => {});
+  }
+}

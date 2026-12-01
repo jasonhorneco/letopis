@@ -84,6 +84,9 @@ class Handler(BaseHTTPRequestHandler):
         assert prefix == 'demo'
         planet = MARS if path == 'mars' or path.startswith('mars/') else EARTH
         path = (path.removeprefix('mars/') if path != 'mars' else '') if planet == MARS else path
+        if path == 'api/map-frame':
+            recent = [event(90, 'hunt', 'Older stale frame.', importance=1)] if case == 'stale' else RECENT
+            return self.send(frame(planet, recent))
         if path == 'api/world':
             return self.send(frame(planet)['world'])
         if path == 'api/snapshot':
@@ -133,7 +136,7 @@ def open_page(browser, origin, case, *, mobile=False, planet=EARTH, bookmarks=No
       for (const [id, seen] of Object.entries({json.dumps(saved)})) localStorage.setItem('letopis.seen.' + id, JSON.stringify(seen));
       sessionStorage.setItem('fixture.initialized', 'yes');
     }}''')
-    page.route_web_socket('**/ws', lambda ws: ws.send(json.dumps(frame(planet)['snap'])))
+    page.route_web_socket('**/ws**', lambda ws: ws.send(json.dumps(frame(planet)['snap'])))
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     responses = []

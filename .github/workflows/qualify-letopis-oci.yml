@@ -41,10 +41,13 @@ jobs:
             "$RUNNER_TEMP/qualified" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$version" "$GITHUB_RUN_ID" "$VAULT_VERSION"
       - name: Install signed Ubuntu registry transport
         run: sudo apt-get update -q && sudo apt-get install -y skopeo
+      - name: Install browser test dependencies
+        run: bash .github/scripts/install_browser_tests.sh
       - name: Import and smoke-test the retained archive
         run: |
           set -euo pipefail
           helper="$PWD/.github/scripts/oci_candidate.py"
+          browser_smoke="$PWD/.github/scripts/oci_browser_smoke.py"
           cd "$RUNNER_TEMP/qualified"
           digest="$(jq -er '.config' receipt.json)"
           python3 "$helper" restore candidate.tar receipt.json "$RUNNER_TEMP/smoke-layout"
@@ -59,7 +62,9 @@ jobs:
              .[0].RootFS.Layers == $receipt[0].diff_ids' >/dev/null
           name="oci-qualification-$GITHUB_RUN_ID"
           trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
-          docker run --detach --name "$name" --network none --env LETOPIS_INIT_NEW=1 --env LETOPIS_SEED=19 "$digest"
+          docker run --detach --name "$name" --network none --env LETOPIS_HOST=127.0.0.1 \
+            --env LETOPIS_INIT_NEW=1 --env LETOPIS_SEED=19 "$digest"
+          test "$(docker inspect -f '{{.Image}} {{.HostConfig.NetworkMode}}' "$name")" = "$digest none"
           ready=false
           for attempt in $(seq 1 30); do
             if docker exec "$name" wget -qO- http://127.0.0.1:2222/api/health | jq -e '.ok == true' >/dev/null; then
@@ -73,6 +78,16 @@ jobs:
           version="$(jq -er '.display_version' receipt.json)"
           docker exec "$name" wget -qO- http://127.0.0.1:2222/version.json |
             jq -e --arg version "$version" '.version == $version' >/dev/null
+          # Keep the exact tested container and its network-none isolation. Only the
+          # test driver joins its loopback namespace, then drops to the runner UID.
+          pid="$(docker inspect -f '{{.State.Pid}}' "$name")"
+          [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+          sudo timeout 120s nsenter --target "$pid" --net -- \
+            setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env "HOME=$HOME" "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/letopis-chromium" \
+            "$RUNNER_TEMP/letopis-browser/bin/python" -B "$browser_smoke" \
+            --expect-version "$version" --expect-build "$GITHUB_SHA"
+          test "$(docker inspect -f '{{.Image}} {{.State.Pid}}' "$name")" = "$digest $pid"
           docker stop -t 60 "$name"
           test "$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$name")" = '0 false'
           test "sha256:$(sha256sum candidate.tar | cut -d' ' -f1)" = "$(jq -er '.archive' receipt.json)"

@@ -8,6 +8,7 @@ import { createGunzip, createGzip } from 'node:zlib';
 import { parseChunked, stringifyChunked } from '@discoveryjs/json-ext';
 import { Simulation, type SimState } from './sim/sim';
 import { Store } from './db';
+import { rounded, startupTiming } from './startupTiming';
 
 export const EARTH = 'world.json.gz';
 export const MARS = 'mars.json.gz';
@@ -67,8 +68,35 @@ export async function writeWorld(file: string, state: SimState) {
 }
 
 export async function readWorld(file: string, id: string, mars = false): Promise<SimState> {
-  const state: SimState = await pipeline(createReadStream(file), createGunzip({ chunkSize: CHUNK }),
-    chunks => parseChunked(chunks, { mode: 'json' }));
+  const timing = startupTiming?.pending ? startupTiming : undefined;
+  const planet = mars ? 'mars' : 'earth';
+  timing?.mark('checkpoint_decode', { planet });
+  const start = timing && performance.now();
+  const cpu = timing && process.cpuUsage();
+  const source = createReadStream(file);
+  const inflate = createGunzip({ chunkSize: CHUNK });
+  let openedMs: number | undefined;
+  let compressedEndMs: number | undefined;
+  let inflatedEndMs: number | undefined;
+  let parserEndMs: number | undefined;
+  const since = () => rounded(performance.now() - start!);
+  if (timing) {
+    source.once('open', () => { openedMs = since(); });
+    source.once('end', () => { compressedEndMs = since(); });
+    inflate.once('end', () => { inflatedEndMs = since(); });
+  }
+  const state: SimState = await pipeline(source, inflate, chunks => {
+    const parsed = parseChunked(chunks, { mode: 'json' });
+    return timing ? parsed.then(value => { parserEndMs = since(); return value; }) : parsed;
+  });
+  if (timing && cpu) {
+    const used = process.cpuUsage(cpu);
+    timing.mark('checkpoint_validate', {
+      planet, openedMs, compressedEndMs, inflatedEndMs, parserEndMs, compressedBytes: source.bytesRead,
+      pipelineMs: since(), processCpuMs: rounded((used.user + used.system) / 1000),
+    });
+  }
+  const validation = timing && performance.now();
   if (!state || typeof state !== 'object') throw new Error('Invalid checkpoint ' + file);
   if (state.version !== 1) throw new WrongWorld('Unsupported checkpoint version in ' + file);
   if (state.worldId !== id || state.planet !== (mars ? 'mars' : undefined)) {
@@ -86,6 +114,9 @@ export async function readWorld(file: string, id: string, mars = false): Promise
     || !state.bands.every(b => b && Number.isSafeInteger(b.id) && typeof b.name === 'string' && Array.isArray(b.techs))) {
     throw new Error('Invalid v1 simulation state in ' + file);
   }
+  timing?.mark('checkpoint_validated', {
+    planet, validationMs: rounded(performance.now() - validation!),
+  });
   return state;
 }
 
@@ -183,6 +214,7 @@ export async function publishSuccessor(data: string, from: string) {
 type Loaded = { earth: Simulation; mars: Simulation | null; finish?: (store: Store) => Promise<void>; fresh?: boolean };
 
 function openPlanets(earth: SimState, mars: SimState | null): Loaded {
+  startupTiming?.mark('construct_simulation');
   if (mars && mars.tick !== earth.tick) throw new Error('Earth and Mars checkpoints have different ticks');
   const loaded = { earth: new Simulation(earth), mars: mars ? new Simulation(mars) : null };
   loaded.earth.use();
@@ -201,9 +233,11 @@ export async function loadPlanets(data: string): Promise<Loaded> {
     if (!empty || expected || day || process.env.LETOPIS_INIT_NEW !== '1') {
       throw new Error('Missing Chronicle. Restore the paired save and Chronicle, or use LETOPIS_INIT_NEW=1 on an empty directory.');
     }
+    startupTiming?.mark('initialize_empty_world');
     const seed = process.env.LETOPIS_SEED ? Number(process.env.LETOPIS_SEED) : undefined;
     return { earth: new Simulation(null, seed), mars: null, fresh: true };
   }
+  startupTiming?.mark('chronicle_identity');
   const rows = Store.readWorlds(db);
   const active = rows.filter(r => r.ended === null && !r.id.endsWith('-mars'));
   if (active.length !== 1) throw new Error('Expected exactly one active Earth in the Chronicle, found ' + active.length);
@@ -223,6 +257,7 @@ export async function loadPlanets(data: string): Promise<Loaded> {
       if (!rows.some(r => r.id === from && r.ended !== null) || present(journal) || marsRow) {
         throw new WrongWorld('Unrecognized staged world transition');
       }
+      startupTiming?.mark('rollover_intent');
       const original = await readWorld(earthFile, from);
       if (original.people.length) throw new WrongWorld('Rollover predecessor is still populated');
       if (present(redFile)) {
@@ -237,6 +272,7 @@ export async function loadPlanets(data: string): Promise<Loaded> {
     }
   }
   if (present(journal)) {
+    startupTiming?.mark('paired_checkpoint_intent');
     const pair: Pair = JSON.parse(await readFile(journal, 'utf8'));
     if (!pair || !/^[0-9a-f-]{36}$/.test(pair.generation) || id !== pair.id || !Number.isSafeInteger(pair.tick)
       || pair.before?.length !== 2 || pair.after?.length !== 2 || pair.after.some(s => !s)
