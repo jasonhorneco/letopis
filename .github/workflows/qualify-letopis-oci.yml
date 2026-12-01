@@ -2,6 +2,11 @@ name: Qualify Letopis OCI candidate
 
 on:
   workflow_dispatch:
+    inputs:
+      vault_version:
+        type: string
+        required: true
+        description: Clean Vault display version to qualify
 
 permissions:
   contents: read
@@ -21,14 +26,19 @@ jobs:
           persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - name: Build and package one exact OCI candidate
+        env:
+          VAULT_VERSION: ${{ inputs.vault_version }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 .github/scripts/oci_candidate.py validate-version "$VAULT_VERSION"
           version="$(jq -er '.version' package.json)"
           docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --build-arg "LETOPIS_VAULT_VERSION=$VAULT_VERSION" \
+            --label "io.letopis.vault.version=$VAULT_VERSION" \
             --build-arg "LETOPIS_BUILD=$GITHUB_SHA" --label "org.opencontainers.image.revision=$GITHUB_SHA" --output "type=oci,dest=$RUNNER_TEMP/build.tar,oci-mediatypes=true" .
           python3 .github/scripts/oci_candidate.py package "$RUNNER_TEMP/build.tar" \
-            "$RUNNER_TEMP/qualified" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$version" "$GITHUB_RUN_ID"
+            "$RUNNER_TEMP/qualified" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$version" "$GITHUB_RUN_ID" "$VAULT_VERSION"
       - name: Install signed Ubuntu registry transport
         run: sudo apt-get update -q && sudo apt-get install -y skopeo
       - name: Import and smoke-test the retained archive
@@ -44,7 +54,9 @@ jobs:
           docker image load --input "$RUNNER_TEMP/smoke.tar"
           docker image inspect "$digest" | jq -e --slurpfile receipt receipt.json \
             'length == 1 and .[0].Id == $receipt[0].config and .[0].Os == "linux" and
-             .[0].Architecture == "amd64" and .[0].RootFS.Layers == $receipt[0].diff_ids' >/dev/null
+             .[0].Architecture == "amd64" and
+             .[0].Config.Labels["io.letopis.vault.version"] == $receipt[0].display_version and
+             .[0].RootFS.Layers == $receipt[0].diff_ids' >/dev/null
           name="oci-qualification-$GITHUB_RUN_ID"
           trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
           docker run --detach --name "$name" --network none --env LETOPIS_INIT_NEW=1 --env LETOPIS_SEED=19 "$digest"
@@ -58,6 +70,9 @@ jobs:
           done
           test "$ready" = true
           docker exec "$name" wget -qO /dev/null http://127.0.0.1:2222/
+          version="$(jq -er '.display_version' receipt.json)"
+          docker exec "$name" wget -qO- http://127.0.0.1:2222/version.json |
+            jq -e --arg version "$version" '.version == $version' >/dev/null
           docker stop -t 60 "$name"
           test "$(docker inspect -f '{{.State.ExitCode}} {{.State.OOMKilled}}' "$name")" = '0 false'
           test "sha256:$(sha256sum candidate.tar | cut -d' ' -f1)" = "$(jq -er '.archive' receipt.json)"

@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
-from oci_candidate import ARTIFACT, LIMIT, REPO, WORKFLOW, Refused as CandidateRefused, json_file, metadata, restore, verify
+from oci_candidate import ARTIFACT, LIMIT, REPO, WORKFLOW, Refused as CandidateRefused, display_version, json_file, metadata, restore, verify
 from promote_source import (
     COMMIT, DIGEST, MAIN, VERSION, NoRedirect, Receipt, Refused, Registry, current_main,
     github, login, promote, require,
@@ -21,7 +21,6 @@ from promote_source import (
 
 READ_API = f'https://api.github.com/repos/{REPO}/'
 MIGRATION = 'protected-main-exclusive-oci-writer-v1'
-DISPLAY_VERSION = r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){1,2}'
 
 
 def positive_id(value):
@@ -142,10 +141,13 @@ def approve(raw, candidate, ids):
                        'tree': candidate['tree'], 'digest': candidate['digest']}.items():
         require(data.get(key) == value, 'owner approval differs from verified candidate')
     require(isinstance(data['previous'], str) and re.fullmatch(DIGEST, data['previous']), 'invalid channel preimage')
-    require(isinstance(data['display_version'], str) and re.fullmatch(DISPLAY_VERSION, data['display_version']),
-            'explicit clean display version required')
+    try:
+        version = display_version(data['display_version'])
+    except CandidateRefused as error:
+        raise Refused(str(error)) from None
+    require(version == candidate.get('display_version'), 'approved Vault version differs from qualified image')
     return ArtifactRelease(candidate['commit'], candidate['tree'], candidate['digest'], data['previous'],
-                           data['display_version'], candidate['version'], run_id, artifact_id)
+                           version, candidate['version'], run_id, artifact_id)
 
 
 class LayoutRegistry(Registry):

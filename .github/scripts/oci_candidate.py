@@ -16,6 +16,8 @@ CONFIG = 'application/vnd.oci.image.config.v1+json'
 LIMIT = 1024**3
 HEX = r'[0-9a-f]{64}'
 SHA = r'[0-9a-f]{40}'
+DISPLAY_VERSION = r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){1,2}'
+DISPLAY_LABEL = 'io.letopis.vault.version'
 
 
 class Refused(ValueError):
@@ -25,6 +27,11 @@ class Refused(ValueError):
 def check(ok, message):
     if not ok:
         raise Refused(message)
+
+
+def display_version(value):
+    check(isinstance(value, str) and re.fullmatch(DISPLAY_VERSION, value), 'explicit clean Vault display version required')
+    return value
 
 
 def sha(path):
@@ -101,7 +108,9 @@ def inspect(layout, files, normalize=False):
         (layout/'index.json').write_text(json.dumps(index, separators=(',', ':')))
     else:
         check(root.get('annotations', {}).get(annotation) == 'candidate', 'invalid layout ref')
-    return {'digest': root['digest'], 'config': manifest['config']['digest'], 'diff_ids': diff_ids}
+    labels = cfg.get('config', {}).get('Labels') or {}
+    return {'digest': root['digest'], 'config': manifest['config']['digest'], 'diff_ids': diff_ids,
+            'display_version': display_version(labels.get(DISPLAY_LABEL))}
 
 
 def metadata(workflow, run, artifacts, commit, attempt=1):
@@ -137,7 +146,7 @@ def verify(workflow, run, artifacts, artifact_id, archive, current, output):
             with zip_in.open(item) as source, (output/item.filename).open('xb') as dest:
                 shutil.copyfileobj(source, dest)
     receipt = json_file(output/'receipt.json')
-    fields = set(current) | {'run_id', 'attempt', 'digest', 'config', 'diff_ids', 'archive'}
+    fields = set(current) | {'run_id', 'attempt', 'digest', 'config', 'diff_ids', 'archive', 'display_version'}
     check(receipt.keys() == fields, 'invalid receipt fields')
     check(all(receipt.get(key) == value for key, value in current.items()), 'receipt source differs from current checkout')
     check(receipt.get('run_id') == run['id'] and receipt.get('attempt') == 1, 'receipt belongs to a different run')
@@ -151,11 +160,13 @@ def restore(archive, layout, receipt):
     check(all(receipt.get(key) == value for key, value in image.items()), 'receipt image identity mismatch')
 
 
-def package(archive, dest, commit, tree, version, run_id):
+def package(archive, dest, commit, tree, version, run_id, vault_version):
+    vault_version = display_version(vault_version)
     check(re.fullmatch(SHA, commit) and re.fullmatch(SHA, tree) and run_id > 0, 'invalid source identity')
     dest.mkdir()
     layout = dest/'layout'
     image = inspect(layout, unpack(archive, layout), normalize=True)
+    check(image['display_version'] == vault_version, 'OCI label differs from requested Vault version')
     tar = dest/'candidate.tar'
     with tarfile.open(tar, 'x:') as out:
         for file in sorted(layout.rglob('*')):
@@ -177,6 +188,9 @@ def main():
     pack.add_argument('tree')
     pack.add_argument('version')
     pack.add_argument('run_id', type=int)
+    pack.add_argument('vault_version')
+    validate = sub.add_parser('validate-version')
+    validate.add_argument('value')
     smoke = sub.add_parser('restore')
     smoke.add_argument('archive', type=Path)
     smoke.add_argument('receipt', type=Path)
@@ -187,7 +201,9 @@ def main():
     verify_cmd.add_argument('dest', type=Path)
     args = parser.parse_args()
     if args.operation == 'package':
-        package(args.archive, args.dest, args.commit, args.tree, args.version, args.run_id)
+        package(args.archive, args.dest, args.commit, args.tree, args.version, args.run_id, args.vault_version)
+    elif args.operation == 'validate-version':
+        display_version(args.value)
     elif args.operation == 'restore':
         restore(args.archive, args.dest, json_file(args.receipt))
     else:

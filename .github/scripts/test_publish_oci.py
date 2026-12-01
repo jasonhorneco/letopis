@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 import zipfile
 
-from oci_bridge_fixture import build, current, run, workflow
-from oci_candidate import ARTIFACT, sha
+from oci_bridge_fixture import DUMMY_DISPLAY, build, current, run, workflow
+from oci_candidate import ARTIFACT, Refused as CandidateRefused, display_version, sha
 import publish_oci as bridge
 from promote_source import Refused, PRODUCTION, promote
 import test_promote_source as existing
@@ -45,7 +45,7 @@ class ArtifactTest(unittest.TestCase):
     def approval(self, receipt):
         return {'run_id': str(self.ids[0]), 'artifact_id': str(self.ids[1]), 'commit': receipt['commit'],
                 'tree': receipt['tree'], 'digest': receipt['digest'], 'previous': 'sha256:' + 'a'*64,
-                'display_version': '99.81'}  # dummy fixture label only
+                'display_version': DUMMY_DISPLAY}  # dummy fixture label only
 
     def test_verified_handoff_and_release_label_is_separate(self):
         receipt = self.fetch()
@@ -89,6 +89,40 @@ class ArtifactTest(unittest.TestCase):
             with self.assertRaises(Refused):
                 bridge.prepare_publish(changed, self.ids, current, self.root, self.api, target)
         target.assert_not_called()
+
+    def test_missing_malformed_and_mismatched_version_rejected(self):
+        receipt = self.fetch()
+        approved = self.approval(receipt)
+        for invalid in (None, '', 'v99.81', '99.081', '99.81\n', '99.81-rc1', '99.82'):
+            with self.subTest(invalid=invalid), self.assertRaises(Refused):
+                bridge.approve(json.dumps({**approved, 'display_version': invalid}), receipt, self.ids)
+        approved.pop('display_version')
+        with self.assertRaisesRegex(Refused, 'missing exact owner approval'):
+            bridge.approve(json.dumps(approved), receipt, self.ids)
+
+    def test_oci_image_label_is_required_and_matches_request(self):
+        for label, requested in ((None, DUMMY_DISPLAY), ('v99.81', DUMMY_DISPLAY),
+                                 ('99.82', DUMMY_DISPLAY), (DUMMY_DISPLAY, '')):
+            with tempfile.TemporaryDirectory() as tmp, self.subTest(label=label, requested=requested):
+                with self.assertRaises(CandidateRefused):
+                    build(Path(tmp), label, requested)
+        self.assertEqual(display_version('99.100'), '99.100')
+
+    def test_rehashed_receipt_cannot_change_image_version(self):
+        root = self.root/'qualified'
+        original = json.loads((root/'receipt.json').read_bytes())
+        listing = next(v for key, v in self.responses.items() if '/artifacts?' in key)
+        for label in (None, '99.82'):
+            receipt = {**original, 'display_version': label}
+            if label is None:
+                receipt.pop('display_version')
+            with zipfile.ZipFile(self.archive, 'w') as archive:
+                archive.write(root/'candidate.tar', 'candidate.tar')
+                archive.writestr('receipt.json', json.dumps(receipt))
+            record = listing['artifacts'][0]
+            record.update(digest=sha(self.archive), size_in_bytes=self.archive.stat().st_size)
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaises(CandidateRefused):
+                bridge.fetch_verified(self.api, self.ids, current, Path(tmp))
 
     def test_changed_main_blocks_before_registry(self):
         receipt = self.fetch()

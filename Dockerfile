@@ -4,6 +4,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
 ARG LETOPIS_BUILD
+ARG LETOPIS_VAULT_VERSION=
 RUN npm run typecheck && LETOPIS_BUILD="$LETOPIS_BUILD" npm run build && npm prune --omit=dev
 
 FROM node:22.20.0-alpine3.22@sha256:aa83e8f13963f17f7f6bd497085112bf12ea6f20b4b826d9b33f2d99594325b6

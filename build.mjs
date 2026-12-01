@@ -5,7 +5,12 @@ import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 const BUILD = process.env.LETOPIS_BUILD || Date.now().toString(36);
 // shown version: package.json "1.7.0" -> "1.07". Small change: minor +1, big change: major +1 and minor 0.
 const [major, minor] = JSON.parse(readFileSync('package.json', 'utf8')).version.split('.');
-const VERSION = `${major}.${minor.padStart(2, '0')}`;
+const vaultVersion = process.env.LETOPIS_VAULT_VERSION ?? '';
+if (vaultVersion && (vaultVersion !== vaultVersion.trim() ||
+  !/^(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){1,2}$/u.test(vaultVersion))) {
+  throw new Error('Invalid LETOPIS_VAULT_VERSION');
+}
+const VERSION = vaultVersion || `${major}.${minor.padStart(2, '0')}`;
 
 mkdirSync('dist/public', { recursive: true });
 cpSync('public', 'dist/public', { recursive: true });
